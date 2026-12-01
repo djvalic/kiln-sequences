@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""The page's script runs without an error: tools/dev_server.py (127.0.0.1,
+a free port, a temp folder) and tests/page_smoke.js in node with a stand-in
+DOM, through every tab for the default and each fixture file, on plugin API
+1.13 (editing: the use switches, "default" / learned labels, the printer's
+current sequence) and 1.12 (read-only, with the reason). Needs node;
+skipped without it. PAGE_SHOTS=<file> keeps the text of each tab.
+
+usage: python3 tests/test_page.py
+"""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLUGIN = os.path.dirname(HERE)
+NODE = shutil.which("node")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class Page(unittest.TestCase):
+    def test_smoke(self):
+        out = self.smoke()
+        self.assertIn("Use my print start", out)
+        self.assertIn("The printer's current print start", out)
+        self.assertIn("Kiln's own print start runs for your prints", out)
+        self.assertIn("Reset learned times", out)
+        self.assertIn("default", out)
+
+    def test_read_only(self):
+        out = self.smoke("1.12")
+        self.assertIn("This Kiln OS has plugin API 1.12", out)
+        self.assertIn("Editing needs plugin API 1.13", out)
+
+    def smoke(self, api=None):
+        port = free_port()
+        work = tempfile.mkdtemp()
+        srv = subprocess.Popen(
+            [sys.executable, os.path.join(PLUGIN, "tools", "dev_server.py"),
+             "--port", str(port), "--dir", work] +
+            (["--api", api] if api else []),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            url = "http://127.0.0.1:%d" % port
+            for _ in range(50):
+                try:
+                    urllib.request.urlopen(url + "/server/kiln_sequences/ui",
+                                           timeout=1).read()
+                    break
+                except OSError:
+                    time.sleep(.1)
+            res = subprocess.run([NODE, os.path.join(HERE, "page_smoke.js"),
+                                  url], capture_output=True, text=True,
+                                 timeout=180)
+            if os.environ.get("PAGE_SHOTS"):
+                with open(os.environ["PAGE_SHOTS"], "w") as f:
+                    f.write(res.stdout)
+            self.assertEqual(res.returncode, 0, res.stdout[-3000:] +
+                             res.stderr[-3000:])
+            self.assertIn("PAGE OK", res.stdout)
+            self.assertIn("Map T0 to slot 3", res.stdout + self._lane(url))
+            return res.stdout
+        finally:
+            srv.terminate()
+            srv.wait(timeout=10)
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _lane(self, url):
+        with urllib.request.urlopen(
+                url + "/server/kiln_sequences/file?filename="
+                "slug_curled_up_NOBRIMS.gcode", timeout=10) as r:
+            return r.read().decode()
+
+
+if __name__ == "__main__":
+    unittest.main()

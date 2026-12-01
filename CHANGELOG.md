@@ -1,0 +1,103 @@
+# Changelog
+
+## 0.2.0 (Unreleased)
+
+The design decisions of 2026-12-01 (docs/design.md, "Design decisions").
+
+- No takeover: enabling the plugin replaces nothing of Kiln's. The single
+  takeover switch is gone; each sequence has its own use switch (start,
+  colour change, end), all off after install. Turning one on with no
+  saved default saves the printer's current sequence as the default first
+  (it must pass the safety rules). A v0.1 store with takeover on reads as
+  all three on.
+- The editor opens on the printer's current sequences, read from its live
+  macros and variables (current.py): Kiln v1.2's start with its
+  variables, Kiln v1.1's start as the nearest blocks (with a note), the
+  plugin's own, or something else (Kiln's default with a note); PRINT_END
+  and T0-T3 likewise. A saved default that isn't in use is offered with
+  "Open it".
+- Plugin API: editing needs 1.13 (the print start helpers become public
+  there; docs/design.md "Kiln side needed" lists them with their
+  parameters). On 1.12 the page is read-only with a message: saving and
+  turning a switch on are refused, turning off and resets work, and
+  sequences.cfg is written with every switch off. plugin.json keeps
+  requires_os 1.12 so the read-only page can load there.
+- Apply (Klipper restart) only while the printer is idle: not printing or
+  paused, and no G-code running (idle_timeout); the page says so.
+- Per-file sequences are checked against the file's fingerprint: Moonraker
+  sends the files still unchanged to Klipper (_KILN_SEQ_FILES ok) when it
+  is ready and after every G-code change, and the dispatcher only runs a
+  file's own sequence when it is in ok (and its size matches). At print
+  start a changed or missing file gets a console line and a Moonraker
+  warning, and the default runs.
+- Learned times: the generated macros mark each block (_KILN_SEQ_MARK,
+  print_stats total_duration into a list variable, only while printing);
+  the backend learns from completed prints a rolling median per block type
+  and parameters (last 15, used from 3 prints on, at most 100 keys,
+  kiln-sequences/learned.json) and clears the log at every print end. Each
+  block shows "default" or "learned (n prints)"; Settings has "Reset
+  learned times". The default constants are documented as measured on one
+  AD5X, 2026-12-01.
+- hot_extrude takes the IFS slot's material (printer.ifs_materials): the
+  slot in the nozzle until the first-colour change, the mapped slot after
+  it, with the file's material as the floor, in the page and the backend.
+  A print temperature below it (a PETG slot for a PLA file at 205 C) is
+  refused with its own message.
+- Login: none of its own, as Mainsail and Fluidd (documented).
+- The colour change stays one block in v0.x; splitting it is a later item.
+- Tests: learning maths, bounds and fallback (test_learn.py); the current
+  sequences (test_current.py); the print-start check for unchanged,
+  changed and missing files; use switches; read-only; slot materials
+  (failing cases, and about 390 page/backend parity cases with slots);
+  the block marks; the batch-mode klippy run gains a not-confirmed case
+  and a mark count.
+- Found: Kiln v1.2 with soak_mode "probe" probes before the nozzle is back
+  at standby after a first-colour change (probe_cold refuses it). Fixed in
+  Kiln (beccd720); current.py recognises the fix and reads that start with
+  a standby settle before the probing soak, which passes. The test
+  fixture is now beccd720's start; the first v1.2 stays flagged.
+- Review fixes (macro review of 90efe79): a file name with ";", '"' or
+  a trailing "\" no longer breaks the dispatcher's warning line (which
+  ended the print start instead of falling back to the default); a swap
+  with nothing to change owes no retraction (the prime line pushed 3 mm
+  into a full nozzle); a Wait block has a cancel point after it (also in
+  the cancel texts). Regression tests for all three.
+- bambufy-compat (owner's decision): while it is enabled, "Use my colour
+  change" is refused in the backend and on the page with the reason, and
+  T0-T3 are never generated. Enabled later with the switch on: when
+  Klipper is ready sequences.cfg is rewritten without them (Moonraker
+  warning, "Restart to apply", the reason on the page), and until that
+  restart the generated T0-T3 hand over to bambufy's _NOPOOP_T.
+- T0-T3 are written only once Klipper has confirmed that no plugin drives
+  the IFS (printer.ad5x_plugins); unsure, as at Moonraker's start
+  (ensure_cfg), they are left out and written when Klipper is ready.
+- The first colour is loaded through Kiln's _PRINT_START_TOOL, as v1.2's
+  start does, so a local.cfg version still applies (a set flush calls
+  IFS_SWAP FLUSH= itself; the block says so). The swap block runs only
+  when the first colour changes, like v1.2's.
+- Live start values: standby/brush temperatures, retract, bed speed and
+  lift, box_z and the soak values follow Kiln's PRINT_START variables at
+  run time unless changed in the editor (a start's "live" list; the
+  printer's v1.2 start and Kiln's default have them all, starts saved
+  before have none). Moonraker checks the variables against the rules
+  when Klipper is ready and sends them as confirmed (_KILN_SEQ_FILES
+  live); the start uses them only while they still match, else its saved
+  values with a console line; a variable that would break a rule gets a
+  Moonraker warning.
+- A first-colour swap with nothing to do leaves no learned-time mark and
+  costs nothing in the estimate.
+- Mark log: Moonraker's clear after a print is CLEAR=<run> (a counter the
+  start's RESET bumps), so a quick next print no longer loses its first
+  marks.
+- Emulator (tests/emu_klippy_batch.sh): two live-value cases; seven SD
+  prints pass in real klippy, and kiln-host's config check loads the
+  macros.
+
+## 0.1.0 (not released)
+
+- First version: the editor page (start, colour change, end, whole print,
+  cancel and pause), the IFS lane with the tool-map check and
+  "map T0 to slot N", per-file and default sequences, generated Klipper
+  macros (takeover switch), safety rules in the page and the backend, the
+  time and filament estimator, Mainsail menu entry, KILN_SEQUENCES link
+  macro for Fluidd.

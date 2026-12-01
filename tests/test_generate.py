@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""The generated sequences.cfg: Klipper's config reader takes it, the default
+sequence renders to the same steps as Kiln v1.2's print_start.cfg on every
+path, the per-file dispatch picks the right macro (and the default for a
+re-sliced file or one Moonraker didn't confirm unchanged), nothing of
+Kiln's is replaced unless a use switch is on (start: PRINT_START, end:
+PRINT_END, colour change: T0-T3; bambufy-compat's T0-T3 win when it is
+there), and the block marks (_KILN_SEQ_MARK) build the log the backend
+learns from (no mark for a swap with nothing to do; a clear sent late
+doesn't take a new start's marks). The start follows PRINT_START's
+variables only while they are the ones Moonraker confirmed (live), loads
+the first colour through _PRINT_START_TOOL, and the review fixes hold:
+a file name that would break the RESPOND line, the retraction owed after
+an empty swap, the cancel point after a Wait.
+
+usage: python3 tests/test_generate.py
+"""
+import ast
+import os
+import re
+import shlex
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kseq  # noqa: E402
+
+from kiln_sequences_lib import blocks, generate, store  # noqa: E402
+
+with open(kseq.fixture("print_start_v12.cfg")) as f:
+    V12 = kseq.read_cfg(f.read())
+
+
+def gen_cp(data=None, **kw):
+    return kseq.read_cfg(generate.generate(data or store.empty(), **kw))
+
+
+PARAMS = {"BED": 55, "EXTRUDER": 220, "TOOL": 0}
+ALL = {"start": True, "swap": True, "end": True}
+
+# PRINT_START's variables changed from v1.2's (local.cfg), and the list
+# Moonraker sends for them (blocks.LIVE_VARS order, soak_mode 1 = probe,
+# whole numbers without ".0", as service.live_gcode writes them)
+CHANGED_VARS = {"standby_temp": 150, "brush_temp": 175, "retract": 2.5,
+                "z_speed": 12, "z_lift": 4, "box_z": 6, "soak_per_degree": 2,
+                "soak_max": 300, "soak_mode": "time", "soak_points": 5}
+CHANGED_LIVE = [150, 175, 2.5, 12, 4, 6, 2, 300, 0, 5]
+
+
+def with_vars(pr, variables, live=None):
+    """printer state with PRINT_START's variables and the confirmed list."""
+    ps = dict(pr["gcode_macro PRINT_START"])
+    ps.update(variables)
+    pr["gcode_macro PRINT_START"] = ps
+    files = dict(pr["gcode_macro _KILN_SEQ_FILES"])
+    files["live"] = list(live or [])
+    pr["gcode_macro _KILN_SEQ_FILES"] = files
+    return pr
+
+
+def set_var(pr, macro, line):
+    """Run one SET_GCODE_VARIABLE line on the printer state, as Klipper
+    does (the value read with ast.literal_eval)."""
+    m = re.match(r'SET_GCODE_VARIABLE MACRO=(\S+) VARIABLE=(\S+) '
+                 r'VALUE=(?:"(.*)"|(\S+))$', line)
+    assert m and m.group(1) == macro, line
+    pr["gcode_macro " + macro][m.group(2)] = ast.literal_eval(
+        m.group(3) if m.group(3) is not None else m.group(4))
+
+
+class DefaultMatchesKiln(unittest.TestCase):
+    def compare(self, params=PARAMS, variables=None, live=None, **state):
+        pr = with_vars(kseq.printer_state(**state), {}, live)
+        theirs = kseq.render(V12, "gcode_macro PRINT_START", pr, params,
+                             variables=variables)
+        if variables:
+            pr = with_vars(pr, variables, live)
+        ours = kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                           pr, params)
+        self.assertEqual(kseq.steps(ours), kseq.steps(theirs))
+        self.assertEqual(kseq.statuses(ours), kseq.statuses(theirs))
+        return kseq.steps(ours)
+
+    def test_first_colour_changes(self):
+        s = self.compare(change=True)
+        self.assertIn("SWAP 1", s)
+        # Kiln's order: home, heat + swap at the box, brush, soak, mesh,
+        # print temperature, prime line
+        order = [x.split()[0] for x in s if x.split()[0] in (
+            "G28", "SWAP", "_NOZZLE_BRUSH", "BED_SOAK_START", "MESH",
+            "_PRIME_LINE", "END")]
+        self.assertEqual(order, ["G28", "SWAP", "_NOZZLE_BRUSH",
+                                 "BED_SOAK_START", "MESH", "_PRIME_LINE",
+                                 "END"])
+
+    def test_already_loaded(self):
+        s = self.compare(change=False)
+        self.assertFalse([x for x in s if x.startswith("SWAP")])
+
+    def test_already_loaded_hot_nozzle(self):
+        s = self.compare(change=False, hot=True)
+        self.assertIn("M106 S255", s)
+
+    def test_slicer_purges(self):
+        self.compare(change=True, slicer_purges=True)
+
+    def test_mapped_tool(self):
+        s = self.compare(change=True, tool_map={"0": 3, "1": 2, "2": 1,
+                                                "3": 4})
+        self.assertIn("SWAP 3", s)
+
+    def test_level0_no_tool(self):
+        self.compare(params={"BED": 60, "EXTRUDER": 215, "TOOL": -1,
+                             "LEVEL": 0})
+
+    def test_soak_param_and_adaptive0(self):
+        self.compare(params={"BED": 80, "EXTRUDER": 240, "TOOL": 1,
+                             "SOAK": 120, "ADAPTIVE": 0})
+
+    def test_live_variables_followed(self):
+        """PRINT_START's variables changed in local.cfg and confirmed by
+        Moonraker: the default start uses them, as Kiln's own does."""
+        for change in (True, False):
+            s = self.compare(variables=CHANGED_VARS, live=CHANGED_LIVE,
+                             change=change)
+            self.assertIn("M104 S150.0", s)
+            self.assertIn("LIFT MM=4 SPEED=12", s)
+            soak = [x for x in s if x.startswith("BED_SOAK_START")][0]
+            self.assertIn("PER_DEGREE=2 MAX=300 MODE=time POINTS=5", soak)
+
+    def test_live_not_confirmed_uses_saved(self):
+        """The variables now aren't the confirmed ones (changed since
+        Moonraker checked them, or never checked): the saved values run,
+        with a console line."""
+        for live in ([], [150, 175, 2.5, 12, 4, 6, 2, 300, 0, 1]):
+            pr = with_vars(kseq.printer_state(), CHANGED_VARS, live)
+            lines = kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                                pr, PARAMS)
+            self.assertIn("M104 S140.0", lines)
+            self.assertNotIn("M104 S150.0", lines)
+            self.assertTrue([x for x in lines if "saved start values" in x])
+
+    def test_own_value_not_live(self):
+        """A value changed in the editor stays the user's: standby_temp out
+        of live keeps 130 while the other values follow PRINT_START."""
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        seq["settings"]["standby_temp"] = 130
+        seq["live"].remove("standby_temp")
+        store.set_default(d, "start", seq)
+        pr = with_vars(kseq.printer_state(), CHANGED_VARS, CHANGED_LIVE)
+        lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        self.assertIn("M104 S130.0", lines)
+        self.assertIn("_KILN_SEQ_TO_BOX Z=6 SPEED=12", lines)
+
+    def test_frozen_start_ignores_live(self):
+        """A start saved before v0.2 (no live names) keeps its values."""
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        seq["live"] = []
+        store.set_default(d, "start", seq)
+        pr = with_vars(kseq.printer_state(), CHANGED_VARS, CHANGED_LIVE)
+        lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        self.assertIn("M104 S140.0", lines)
+        self.assertFalse([x for x in lines if "saved start values" in x])
+
+    def test_first_colour_through_print_start_tool(self):
+        """As v1.2: _PRINT_START_TOOL CHANNEL=<the tool map's slot>, so a
+        local.cfg version applies; IFS_SWAP itself only for a set flush."""
+        pr = kseq.printer_state(change=True, tool_map={"0": 3, "1": 2,
+                                                       "2": 1, "3": 4})
+        lines = kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        self.assertIn("_PRINT_START_TOOL CHANNEL=3", lines)
+        self.assertFalse([x for x in lines if x.startswith("IFS_SWAP")])
+        i = lines.index("_PRINT_START_TOOL CHANNEL=3")
+        self.assertEqual(lines[i + 1], "_PRINT_START_CHECK")
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        [b for b in seq["blocks"] if b["type"] == "swap"][0]["params"][
+            "flush"] = 120
+        store.set_default(d, "start", seq)
+        lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        self.assertIn("IFS_SWAP CHANNEL=3 FLUSH=120", lines)
+        self.assertNotIn("_PRINT_START_TOOL CHANNEL=3", lines)
+
+    def test_bad_parameters_refused_alike(self):
+        for params in ({"BED": "[bed_temperature]", "EXTRUDER": 220},
+                       {"BED": 60, "EXTRUDER": 100},
+                       {"BED": 200, "EXTRUDER": 220}):
+            pr = kseq.printer_state()
+            with self.assertRaises(kseq.MacroError) as a:
+                kseq.render(V12, "gcode_macro PRINT_START", pr, params)
+            with self.assertRaises(kseq.MacroError) as b:
+                kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, params)
+            self.assertEqual(str(a.exception), str(b.exception))
+
+
+def start_with_swap(when):
+    """Kiln's default with the first-colour swap set to run `when`."""
+    d = store.empty()
+    seq = blocks.kiln_default("start")
+    for b in seq["blocks"]:
+        if b["type"] == "swap":
+            b["when"] = when
+    store.set_default(d, "start", seq)
+    return d
+
+
+class ReviewFixes(unittest.TestCase):
+    """The macro review of 90efe79 (generate.py)."""
+
+    def owed(self, d, change, slicer_purges=False):
+        pr = kseq.printer_state(change=change, slicer_purges=slicer_purges)
+        lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        sets = [x for x in lines if "VARIABLE=owed" in x]
+        self.assertEqual(len(sets), 1)
+        self.assertTrue([x for x in lines if x.startswith(
+            "_KILN_SEQ_START_END MM=")])
+        return float(sets[0].rsplit("=", 1)[1]), lines
+
+    def test_owed_after_empty_swap(self):
+        """A swap with nothing to change (its colour in the nozzle) leaves
+        no retraction for the prime line to put back: an "always" block
+        owes it only when the colour changes, a "no_change" one never.
+        Before the fix the prime line pushed 3 mm into a full nozzle."""
+        for when in ("always", "change"):
+            d = start_with_swap(when)
+            self.assertEqual(self.owed(d, change=False)[0], 0)
+            self.assertEqual(self.owed(d, change=True)[0], 3)
+            self.assertEqual(self.owed(d, change=True,
+                                       slicer_purges=True)[0], 0)
+        d = start_with_swap("no_change")
+        for change in (True, False):
+            owed, lines = self.owed(d, change=change)
+            self.assertEqual(owed, 0)
+            self.assertFalse([x for x in lines if x.startswith(
+                ("_PRINT_START_TOOL", "IFS_SWAP"))])
+
+    def test_wait_block_has_cancel_point(self):
+        """A cancel during a Wait block ends the start right after it."""
+        d = data_with_file("slug.gcode", 1234)      # ends with a 5 s Wait
+        lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_" +
+                            generate.file_id("slug.gcode"),
+                            kseq.printer_state(), PARAMS)
+        i = lines.index("G4 P5000")
+        self.assertEqual(lines[i - 1], "M400")
+        self.assertEqual(lines[i + 1], "_PRINT_START_CHECK")
+        from kiln_sequences_lib import service
+        seq = d["files"]["slug.gcode"]["sequences"]["start"]
+        self.assertEqual(service.cancel_points(seq)[-1],
+                         "This step finishes, then the start ends.")
+
+    def test_file_name_safe_in_respond(self):
+        """A file name with ';', '"' or a trailing '\\' made the warning a
+        malformed command, which ended the print start instead of falling
+        back to the default. The line must parse as Klipper parses it
+        (gcode.py: cut at ';', then the parameters as shlex reads them)."""
+        for name in ('semi;colon.gcode', 'say "hi".gcode', 'back\\',
+                     'all ;"\\ #x.gcode\\'):
+            d = data_with_file(name, 1234)
+            for ok, why in ((True, "changed since"),
+                            (False, "not confirmed")):
+                size = 9999 if ok else 1234
+                cp = gen_cp(d)
+                pr = kseq.printer_state(extra={
+                    "print_stats": {"state": "printing", "filename": name},
+                    "virtual_sdcard": {"file_size": size},
+                    "gcode_macro _KILN_SEQ_FILES": files_vars(cp, ok)})
+                lines = kseq.render(cp, "gcode_macro KILN_SEQ_PRINT_START",
+                                    pr, PARAMS)
+                resp = lines[0]
+                self.assertTrue(resp.startswith("RESPOND TYPE=error"), lines)
+                self.assertNotIn(";", resp)
+                args = dict(a.split("=", 1) for a in shlex.split(
+                    resp.split(None, 1)[1]))
+                self.assertIn(why, args["MSG"])
+                self.assertTrue(lines[-1].startswith(
+                    "_KILN_SEQ_START_DEFAULT"))
+
+
+class Shape(unittest.TestCase):
+    def test_no_comment_characters(self):
+        """Klipper cuts a line at '#' and ';' starts a comment: neither may
+        be in a generated line that isn't a comment, whatever the file
+        names are."""
+        d = data_with_file("a #1; b%.gcode", 10)
+        st = blocks.kiln_default("start")
+        st["blocks"][2]["status"] = "Homing now"
+        store.set_file(d, "x'y\"z.gcode", {"size": 1, "fingerprint": "f"},
+                       "start", st)
+        for ln in generate.generate(d, use=ALL).split("\n"):
+            if ln.lstrip().startswith("#"):
+                continue
+            self.assertNotIn("#", ln)
+            self.assertNotIn(";", ln)
+        files = kseq.macro_vars(gen_cp(d), "gcode_macro _KILN_SEQ_FILES")[
+            "files"]
+        self.assertEqual(sorted(files), ["a #1; b%.gcode", "x'y\"z.gcode"])
+
+    def test_only_gcode_macros(self):
+        cp = gen_cp(use=ALL)
+        for s in cp.sections():
+            self.assertTrue(s.startswith("gcode_macro "), s)
+
+    def test_names_parse_as_one_command(self):
+        """Klipper's G-code parser (gcode.py args_r) cuts a command name at
+        a digit after a letter: every macro name must survive it."""
+        import re
+        args_r = re.compile(r"([A-Z_]+|[A-Z*])")
+        d = data_with_file("one.gcode", 1)
+        store.set_file(d, "two 2.gcode", {"size": 1, "fingerprint": "f"},
+                       "end", blocks.kiln_default("end"))
+        for s in gen_cp(d, use=ALL).sections():
+            name = s.split(" ", 1)[1]
+            parts = args_r.split(name.upper())
+            cmd = parts[1] + parts[2].strip()
+            if name not in ("T0", "T1", "T2", "T3"):
+                self.assertEqual(cmd, name)
+
+    def test_names(self):
+        cp = gen_cp()
+        names = [s.split(" ", 1)[1] for s in cp.sections()]
+        for n in names:
+            self.assertTrue(n.lstrip("_").startswith("KILN_SEQ"), n)
+        self.assertIn("KILN_SEQ_PRINT_START", names)
+        self.assertNotIn("PRINT_START", names)
+
+    def test_nothing_replaced_by_default(self):
+        """Enabling the plugin replaces nothing: a new store (every use
+        switch off) defines none of Kiln's macros."""
+        names = [s.split(" ", 1)[1] for s in gen_cp().sections()]
+        for n in ("PRINT_START", "PRINT_END", "T0", "T1", "T2", "T3"):
+            self.assertNotIn(n, names)
+        d = store.empty()
+        d["takeover"] = True        # v0.1's switch means nothing to generate
+        names = [s.split(" ", 1)[1] for s in gen_cp(d).sections()]
+        self.assertNotIn("PRINT_START", names)
+
+    def test_use_switches(self):
+        def names(**use):
+            return [s.split(" ", 1)[1] for s in gen_cp(use=use).sections()]
+        self.assertIn("PRINT_START", names(start=True))
+        self.assertNotIn("PRINT_END", names(start=True))
+        self.assertNotIn("T0", names(start=True))
+        self.assertIn("PRINT_END", names(end=True))
+        self.assertNotIn("PRINT_START", names(end=True))
+        n = names(swap=True)
+        for t in ("T0", "T1", "T2", "T3"):
+            self.assertIn(t, n)
+        self.assertNotIn("PRINT_START", n)
+        n = [s.split(" ", 1)[1] for s in gen_cp(
+            use=ALL, with_tools=False).sections()]
+        self.assertNotIn("T0", n)
+        # The store's switches are read when use= isn't given
+        d = store.empty()
+        d["use"]["end"] = True
+        n = [s.split(" ", 1)[1] for s in gen_cp(d).sections()]
+        self.assertIn("PRINT_END", n)
+        self.assertNotIn("PRINT_START", n)
+        v = kseq.macro_vars(gen_cp(d), "gcode_macro _KILN_SEQ_FILES")
+        self.assertEqual((v["use_start"], v["use_swap"], v["use_end"]),
+                         (0, 0, 1))
+        self.assertEqual(v["ok"], [])
+
+    def test_end_matches_print_end(self):
+        cp = gen_cp()
+        pr = kseq.printer_state()
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_END_DEFAULT", pr)
+        lines = [x for x in lines if not x.startswith("_KILN_SEQ_MARK")]
+        self.assertEqual(lines, [
+            "M400", "_KILN_SEQ_PARK_END LIFT=10 X=107.5 Y=215",
+            "M104 S0", "M140 S0", "M106 S0", "M84 X Y E",
+            "_KILN_START_DONE RESET=1"])
+
+
+def data_with_file(name, size, fp="abc", swap=None):
+    d = store.empty()
+    seq = blocks.kiln_default("start")
+    seq["blocks"].append(blocks.block("dwell", seconds=5))
+    info = {"size": size, "fingerprint": fp}
+    store.set_file(d, name, info, "start", seq)
+    if swap:
+        store.set_file(d, name, info, "swap", swap)
+    return d
+
+
+def files_vars(cp, ok=True):
+    """_KILN_SEQ_FILES as Klipper holds it; ok=True: Moonraker confirmed
+    every file unchanged (SET_GCODE_VARIABLE ... VARIABLE=ok)."""
+    v = kseq.macro_vars(cp, "gcode_macro _KILN_SEQ_FILES")
+    if ok is True:
+        v["ok"] = [f["n"] for f in v["files"].values()]
+    elif ok:
+        v["ok"] = list(ok)
+    return v
+
+
+class Dispatch(unittest.TestCase):
+    def pick(self, d, filename, size, state="printing", ok=True):
+        cp = gen_cp(d)
+        pr = kseq.printer_state(extra={
+            "print_stats": {"state": state, "filename": filename},
+            "virtual_sdcard": {"file_size": size},
+            "gcode_macro _KILN_SEQ_FILES": files_vars(cp, ok)})
+        return kseq.render(cp, "gcode_macro KILN_SEQ_PRINT_START", pr,
+                           PARAMS)
+
+    def test_file_own(self):
+        name = "sub dir/slug #2; v1 100%.gcode"
+        d = data_with_file(name, 1234)
+        lines = self.pick(d, name, 1234)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("_KILN_SEQ_START_" +
+                                            generate.file_id(name)), lines)
+        self.assertIn("TOOL=0", lines[0])
+
+    def test_resliced_uses_default(self):
+        d = data_with_file("slug.gcode", 1234)
+        lines = self.pick(d, "slug.gcode", 9999)
+        self.assertTrue(lines[0].startswith("RESPOND TYPE=error"))
+        self.assertIn("changed since its sequence was saved", lines[0])
+        self.assertTrue(lines[-1].startswith("_KILN_SEQ_START_DEFAULT"))
+
+    def test_not_confirmed_uses_default(self):
+        """Same size, but Moonraker found the fingerprint changed (or never
+        checked): the file isn't in ok, the default runs."""
+        d = data_with_file("slug.gcode", 1234)
+        for ok in (False, [7]):
+            lines = self.pick(d, "slug.gcode", 1234, ok=ok)
+            self.assertTrue(lines[0].startswith("RESPOND TYPE=error"), lines)
+            self.assertIn("not confirmed unchanged", lines[0])
+            self.assertTrue(lines[-1].startswith("_KILN_SEQ_START_DEFAULT"))
+
+    def test_map_numbers_and_fingerprints(self):
+        d = data_with_file("b.gcode", 1, fp="bbb")
+        store.set_file(d, "a.gcode", {"size": 2, "fingerprint": "aaa"},
+                       "end", blocks.kiln_default("end"))
+        files = kseq.macro_vars(gen_cp(d), "gcode_macro _KILN_SEQ_FILES")[
+            "files"]
+        self.assertEqual((files["a.gcode"]["n"], files["a.gcode"]["fp"]),
+                         (1, "aaa"))
+        self.assertEqual((files["b.gcode"]["n"], files["b.gcode"]["fp"]),
+                         (2, "bbb"))
+
+    def test_other_file_default(self):
+        d = data_with_file("slug.gcode", 1234)
+        lines = self.pick(d, "other.gcode", 1234)
+        self.assertTrue(lines[0].startswith("_KILN_SEQ_START_DEFAULT"))
+
+    def test_not_printing_default(self):
+        d = data_with_file("slug.gcode", 1234)
+        lines = self.pick(d, "slug.gcode", 1234, state="standby")
+        self.assertTrue(lines[0].startswith("_KILN_SEQ_START_DEFAULT"))
+
+    def test_file_macro_renders(self):
+        d = data_with_file("slug.gcode", 1234)
+        cp = gen_cp(d)
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_START_" +
+                            generate.file_id("slug.gcode"),
+                            kseq.printer_state(), PARAMS)
+        self.assertIn("G4 P5000", lines)
+
+    def test_swap_settings(self):
+        swap = blocks.kiln_default("swap")
+        swap["blocks"][0]["params"].update(flush=150, rounds=1,
+                                           purge="purge")
+        d = data_with_file("slug.gcode", 1234, swap=swap)
+        cp = gen_cp(d, use=ALL)
+        pr = kseq.printer_state(extra={
+            "print_stats": {"state": "printing", "filename": "slug.gcode"},
+            "virtual_sdcard": {"file_size": 1234},
+            "gcode_macro _KILN_SEQ_FILES": files_vars(cp)})
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_SWAP", pr,
+                            {"TOOL": 2})
+        self.assertEqual(lines, ["IFS_SWAP CHANNEL=3 FLUSH=150 ROUNDS=1 "
+                                 "PURGE=1"])
+        lines = kseq.render(cp, "gcode_macro T2", pr)
+        self.assertEqual(lines, ["_KILN_SEQ_SWAP TOOL=2"])
+
+    def test_bambufy_tool_change_wins(self):
+        """bambufy-compat enabled after sequences.cfg was written (with the
+        swap switch on): until the backend leaves T0-T3 out, the T0-T3 Klipper
+        kept run bambufy's tool change (its _NOPOOP_T), never ours."""
+        cp = gen_cp(use=ALL)
+        pr = kseq.printer_state(extra={"gcode_macro _NOPOOP_T": {}})
+        for t in range(4):
+            self.assertEqual(kseq.render(cp, "gcode_macro T%d" % t, pr),
+                             ["_NOPOOP_T TOOL=%d" % t])
+
+
+class Marks(unittest.TestCase):
+    """The marks run in order and build the log learn.py reads."""
+
+    def run_start(self, state="printing", d=None, **pstate):
+        cp = gen_cp(d)
+        pr = kseq.printer_state(**pstate)
+        pr["print_stats"]["state"] = state
+        pr["print_stats"]["total_duration"] = 0.0
+        pr["gcode_macro _KILN_SEQ_MARK"] = kseq.macro_vars(
+            cp, "gcode_macro _KILN_SEQ_MARK")
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_START_DEFAULT", pr,
+                            PARAMS)
+        self.run_marks(cp, pr, lines)
+        return lines, pr["gcode_macro _KILN_SEQ_MARK"]["log"]
+
+    def run_marks(self, cp, pr, lines):
+        """Run the mark lines one after the other as Klipper would, the
+        print's clock moving 10 s per mark and the nozzle warming."""
+        for ln in lines:
+            if not ln.startswith("_KILN_SEQ_MARK"):
+                continue
+            pr["print_stats"]["total_duration"] += 10.0
+            pr["extruder"]["temperature"] += 5.0
+            self.mark(cp, pr, ln)
+
+    def mark(self, cp, pr, ln):
+        params = dict(kv.split("=", 1) for kv in ln.split()[1:])
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_MARK", pr, params,
+                          variables=pr["gcode_macro _KILN_SEQ_MARK"])
+        for o in out:
+            set_var(pr, "_KILN_SEQ_MARK", o)
+
+    def test_log(self):
+        from kiln_sequences_lib import learn
+        lines, log = self.run_start(change=False)
+        self.assertEqual(log[0][0], -1)         # the start began
+        self.assertEqual(log[-1][0], learn.START_DONE)
+        # one mark per block that ran: 19 blocks, 3 only when it changes
+        self.assertEqual(len(log), 1 + 16 + 1)
+        heat = [e for e in log if e[2] == learn.CODES["heat_nozzle"] and
+                e[5] == 2]
+        self.assertTrue(heat)
+        self.assertEqual(heat[0][4], 140.0)     # waits for standby
+        keys = [k for k, d in learn.durations(log)]
+        self.assertIn("home", keys)
+        self.assertIn("probe|adaptive", keys)
+        self.assertTrue(all(d == 10.0 for k, d in learn.durations(log)))
+        for ln in lines:
+            if ln.startswith("_KILN_SEQ_MARK"):
+                self.assertNotIn("{", ln)
+
+    def test_change_path_marks_swap(self):
+        from kiln_sequences_lib import learn
+        _, log = self.run_start(change=True)
+        self.assertIn(learn.CODES["swap"], [e[2] for e in log])
+        self.assertIn("swap|purge", [k for k, d in learn.durations(log)])
+        _, log = self.run_start(change=True, slicer_purges=True)
+        self.assertIn("swap|prime", [k for k, d in learn.durations(log)])
+
+    def test_not_printing_no_log(self):
+        _, log = self.run_start(state="standby")
+        self.assertEqual(log, [])
+
+    def test_empty_swap_not_marked(self):
+        """A swap block that runs "always" with its colour already in the
+        nozzle does nothing: it leaves no mark (learn.py would take its
+        instant for a colour change's time), and doesn't call the load."""
+        from kiln_sequences_lib import learn
+        d = start_with_swap("always")
+        lines, log = self.run_start(d=d, change=False)
+        self.assertNotIn(learn.CODES["swap"], [e[2] for e in log])
+        self.assertFalse([k for k, _ in learn.durations(log)
+                          if k.startswith("swap")])
+        self.assertFalse([x for x in lines if x.startswith(
+            ("_PRINT_START_TOOL", "IFS_SWAP"))])
+        lines, log = self.run_start(d=d, change=True)
+        self.assertIn(learn.CODES["swap"], [e[2] for e in log])
+
+    def test_late_clear_keeps_new_marks(self):
+        """Moonraker reads the log and run when a print ends, then sends
+        CLEAR=<run>. When the next print's start has begun meanwhile, the
+        clear leaves its log alone; otherwise it clears."""
+        cp = gen_cp()
+        _, log = self.run_start(change=False)
+        self.assertEqual(log[0][3], 1)          # the start entry: run 1
+        pr = kseq.printer_state()
+        pr["print_stats"].update(state="printing", total_duration=0.0)
+        pr["gcode_macro _KILN_SEQ_MARK"] = kseq.macro_vars(
+            cp, "gcode_macro _KILN_SEQ_MARK")
+        self.mark(cp, pr, "_KILN_SEQ_MARK RESET=0")
+        self.mark(cp, pr, "_KILN_SEQ_MARK B=0 C=1")
+        read_run = pr["gcode_macro _KILN_SEQ_MARK"]["run"]
+        pr["print_stats"]["state"] = "complete"
+        # The next print starts before Moonraker's clear arrives
+        pr["print_stats"]["state"] = "printing"
+        self.mark(cp, pr, "_KILN_SEQ_MARK RESET=0")
+        self.mark(cp, pr, "_KILN_SEQ_MARK B=0 C=1")
+        new = list(pr["gcode_macro _KILN_SEQ_MARK"]["log"])
+        self.mark(cp, pr, "_KILN_SEQ_MARK CLEAR=%d" % read_run)
+        self.assertEqual(pr["gcode_macro _KILN_SEQ_MARK"]["log"], new)
+        self.assertEqual(len(new), 2)
+        # In time (no new start): cleared, also while not printing
+        pr["print_stats"]["state"] = "complete"
+        self.mark(cp, pr, "_KILN_SEQ_MARK CLEAR=%d" %
+                  pr["gcode_macro _KILN_SEQ_MARK"]["run"])
+        self.assertEqual(pr["gcode_macro _KILN_SEQ_MARK"]["log"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

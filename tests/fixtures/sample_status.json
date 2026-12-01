@@ -1,0 +1,33 @@
+{
+  "ifs": {
+    "connected": true, "channel_count": 4, "channel": 1, "loaded_source": "kiln",
+    "active_channel": 1, "loaded_channels": [1, 2, 3],
+    "inserted": [1, 1, 1, 0],
+    "colors": ["#F600EC", "#FFFFFF", "#FA0000", ""],
+    "tool_map": {"0": 1, "1": 2, "2": 3, "3": 4},
+    "map_mode": "fixed"
+  },
+  "ifs_materials": {
+    "slots": {
+      "1": {"type": "PETG", "color": "#F600EC", "temp": 240},
+      "2": {"type": "PLA", "color": "#FFFFFF", "temp": 220},
+      "3": {"type": "PLA", "color": "#FA0000", "temp": 220},
+      "4": {"type": null, "color": null, "temp": null}
+    }
+  },
+  "ad5x_soak": {"enabled": true, "calibration": {
+    "60": {"settle": 600, "drift": 0.04, "from": 25, "points": 1, "date": "2026-11-20"}}},
+  "extruder": {"temperature": 26.0, "target": 0.0},
+  "heater_bed": {"temperature": 24.0, "target": 0.0},
+  "print_stats": {"state": "standby", "filename": ""},
+  "idle_timeout": {"state": "Ready"},
+  "save_variables": {"variables": {"use_trash_on_print": 1}},
+  "gcode_macro PRINT_START": {"mesh_every_print": 1, "adaptive_mesh": 1},
+  "ad5x_nozzle": {"size": 0.6},
+  "ad5x_plugins": {"ifs_owner": "", "api_version": "1.13", "enabled": ["sequences"]},
+  "configfile": {"settings": {
+    "extruder": {"max_temp": 350.0, "min_extrude_temp": 170.0, "nozzle_diameter": 0.6},
+    "heater_bed": {"max_temp": 130.0},
+    "stepper_z": {"position_endstop": 220.0, "position_max": 230.0}
+  }}
+}

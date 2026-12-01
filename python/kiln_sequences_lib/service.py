@@ -1,0 +1,814 @@
+# kiln-sequences: the page's API as plain functions. The Moonraker
+# component (moonraker/components/kiln_sequences.py) and the laptop dev
+# server (tools/dev_server.py) both call these, with the printer's status
+# (Klipper objects, as Moonraker's objects/query returns them) passed in.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import copy
+import os
+
+from . import VERSION, blocks, current, estimate, gcodefile, generate
+from . import ifslane, learn, navi, safety, store
+from .blocks import KINDS, SequenceError
+
+STATUS_OBJECTS = {
+    "ifs": None, "ifs_materials": None, "ad5x_soak": None,
+    "extruder": ["temperature", "target"],
+    "heater_bed": ["temperature", "target"],
+    "print_stats": ["state", "filename"], "save_variables": None,
+    "idle_timeout": ["state"],
+    "gcode_macro PRINT_START": None, "gcode_macro _KILN_SEQ_FILES":
+    ["generation", "use_start", "use_swap", "use_end", "files", "ok"],
+    "ad5x_nozzle": ["size"],
+    "ad5x_plugins": ["ifs_owner", "api_version", "enabled"],
+}
+
+# A plugin with its own T0-T3 on Kiln's IFS (bambufy-compat: _NOPOOP lets
+# the prime tower take the next change's purge, plugin.cfg's _NOPOOP_T).
+# While it is enabled the colour change switch is refused and T0-T3 are
+# never generated (owner, 2026-12-01).
+TOOL_PLUGINS = ("bambufy-compat",)
+CLASH_TEXT = (
+    "%s is enabled: its own T0-T3 run every colour change (with _NOPOOP the "
+    "prime tower takes the purge), so the colour change saved here can't be "
+    "used. Disable %s (DISABLE_PLUGIN NAME=%s) to use yours.")
+OWNER_TEXT = ("The %s plugin drives the IFS: its own T0-T3 run, not the "
+              "colour change saved here.")
+UNSURE_TEXT = ("Kiln Sequences couldn't confirm that no other plugin drives "
+               "the IFS (Klipper didn't report its plugins), so T0-T3 aren't "
+               "replaced yet.")
+
+# Editing needs plugin API 1.13 (Kiln OS v1.2): the generated start calls
+# Kiln's print start helpers (_PRINT_START_WAIT with MAXIMUM=, ...), which
+# 1.13 makes public (docs/design.md, "Kiln side needed"). Below it the
+# page shows the printer's sequences read-only.
+EDIT_API = (1, 13)
+OS_RELEASE = "/usr/lib/os-release"
+READ_ONLY_TEXT = (
+    "This Kiln OS has plugin API %s. Editing needs plugin API 1.13 (Kiln "
+    "OS v1.2), where the print start helpers the plugin calls are public. "
+    "The page shows the printer's sequences read-only; nothing is saved "
+    "or replaced.")
+
+
+def parse_api(v):
+    try:
+        major, minor = str(v).strip().strip('"').split(".")[:2]
+        return int(major), int(minor)
+    except (TypeError, ValueError):
+        return None
+
+
+def os_release_api(path=OS_RELEASE):
+    """AD5X_PLUGIN_API from os-release (docs/plugin-api.md), or None."""
+    try:
+        with open(path) as f:
+            for ln in f:
+                if ln.startswith("AD5X_PLUGIN_API="):
+                    return parse_api(ln.split("=", 1)[1])
+    except OSError:
+        pass
+    return None
+
+
+def is_printing(status):
+    return (status.get("print_stats") or {}).get("state") in (
+        "printing", "paused")
+
+
+def is_busy(status):
+    """Not idle: a print, or Klipper running G-code (idle_timeout)."""
+    return is_printing(status) or (status.get("idle_timeout") or {}).get(
+        "state") == "Printing"
+
+# What a cancel does at each step of the start (Kiln v1.2: ad5x_soak notes
+# the cancel at once; the start ends at the next _PRINT_START_CHECK).
+CANCEL_AFTER = (
+    "CANCEL_PRINT then switches the heaters and the part fan off, parks the "
+    "head at the back with the bed 10 mm lower (never past the bottom), "
+    "turns the X, Y and extruder motors off and resets the print's tool map.")
+PAUSE_TEXT = [
+    "A pause asked for during the start takes effect when the whole start "
+    "has run: Klipper pauses between G-code commands, and the start is one "
+    "command (PRINT_START).",
+    "During the print, PAUSE stops where the head is: no park, heaters stay "
+    "on (Kiln's PAUSE is Klipper's; zmod-compat adds the way back from the "
+    "purge box after an M600). RESUME goes on from the same spot.",
+    "An IFS colour change that is running is finished before a pause or a "
+    "cancel takes effect.",
+]
+
+
+def limits_from(status):
+    cfg = ((status.get("configfile") or {}).get("settings") or {})
+    ext = cfg.get("extruder") or {}
+    bed = cfg.get("heater_bed") or {}
+    lim = dict(blocks.DEFAULT_LIMITS)
+    if ext.get("max_temp") is not None:
+        lim["nozzle_max"] = min(300.0, float(ext["max_temp"]))
+    if ext.get("min_extrude_temp") is not None:
+        lim["nozzle_min_extrude"] = float(ext["min_extrude_temp"])
+    if bed.get("max_temp") is not None:
+        lim["bed_max"] = float(bed["max_temp"])
+    return lim
+
+
+def first_change(file_info, status):
+    """Would Kiln's start change the first colour for this file now?
+    (print_start.cfg's rule.) None when it can't be known."""
+    ifs = status.get("ifs")
+    if not ifs or not file_info:
+        return None
+    tool = file_info.get("start_tool")
+    if tool is None or tool < 0:
+        return False
+    chan = ifslane.tool_map(ifs).get(tool, tool + 1)
+    have = int(ifs.get("channel") or 0)
+    return have != chan or ifs.get("loaded_source") == "adopted"
+
+
+def context(file_info, status, change=None):
+    """The estimator's context for a file (or none: Kiln's usual values)."""
+    fi = file_info or {}
+    ifs = status.get("ifs") or {}
+    sv = ((status.get("save_variables") or {}).get("variables") or {})
+    psv = status.get("gcode_macro PRINT_START") or {}
+    lane = ifslane.slots_from_status(ifs, status.get("ifs_materials"))
+    tool = fi.get("start_tool")
+    colors = fi.get("colors") or []
+    dens = fi.get("densities") or []
+    nozzle_ch = int(ifs.get("channel") or 0)
+    if change is None:
+        change = first_change(fi, status)
+        if change is None:
+            change = True
+    pt = fi.get("prime_tower")
+    if pt is None:
+        mode = sv.get("use_trash_on_print", 1)
+        slicer_purges = str(mode) in ("0", "2")
+    else:
+        slicer_purges = bool(pt)
+    flush = sv.get("ifs_flush")
+    try:
+        flush = float(flush) if flush not in (None, "") else None
+    except (TypeError, ValueError):
+        flush = None
+    size = (status.get("ad5x_nozzle") or {}).get("size")
+    return {
+        "nozzle": float(fi.get("nozzle") or 220.0),
+        "bed": float(fi.get("bed") if fi.get("bed") is not None else 60.0),
+        "change": bool(change),
+        "slicer_purges": slicer_purges,
+        "level": fi.get("level") if fi.get("level") is not None else
+        int(psv.get("mesh_every_print", 1)),
+        "adaptive": fi.get("adaptive") if fi.get("adaptive") is not None
+        else int(psv.get("adaptive_mesh", 1)),
+        "calibration": (status.get("ad5x_soak") or {}).get("calibration"),
+        "objects_bbox": fi.get("objects_bbox"),
+        "first_color": colors[tool] if tool is not None and
+        0 <= tool < len(colors) else None,
+        "loaded_color": lane[nozzle_ch - 1]["color"]
+        if 0 < nozzle_ch <= len(lane) else None,
+        "tuned_flush": flush,
+        "nozzle_size": size,
+        "density": dens[tool] if tool is not None and
+        0 <= tool < len(dens) else None,
+        "nozzle_now": float((status.get("extruder") or {}).get(
+            "temperature") or 25.0),
+        "bed_now": float((status.get("heater_bed") or {}).get(
+            "temperature") or 25.0),
+    }
+
+
+def cancel_points(seq):
+    """Per start block: what a cancel there does (read-only on the page)."""
+    out = []
+    checks = []
+    for i, b in enumerate(seq["blocks"]):
+        t, p = b["type"], b["params"]
+        has_check = t in ("home", "swap", "soak", "zcheck", "mesh",
+                          "dwell") or (t == "heat" and p["wait"] != "none")
+        checks.append(has_check)
+    for i, b in enumerate(seq["blocks"]):
+        t, p = b["type"], b["params"]
+        if (t == "heat" and p["wait"] != "none") or t == "soak":
+            txt = "The wait ends within a second."
+        elif t in ("zcheck", "mesh"):
+            txt = "The probing in progress is finished first, then the start ends."
+        elif t == "swap":
+            txt = "The colour change in progress is finished first, then the start ends."
+        elif t == "home":
+            txt = "Homing is finished first, then the start ends."
+        else:
+            nxt = next((j for j in range(i, len(checks)) if checks[j]), None)
+            if nxt is None:
+                txt = "The rest of the start runs (no later check), then the print is cancelled."
+            elif nxt == i:
+                txt = "This step finishes, then the start ends."
+            else:
+                txt = "The start goes on up to block %d (%s), then ends." % (
+                    nxt + 1, blocks.CATALOG[seq["blocks"][nxt]["type"]]["title"])
+        out.append(txt)
+    return out
+
+
+class Service:
+    def __init__(self, config_dir, gcodes_dir, os_release=OS_RELEASE):
+        self.config_dir = config_dir
+        self.gcodes_dir = gcodes_dir
+        self.dir = os.path.join(config_dir, "kiln-sequences")
+        self.store_path = os.path.join(self.dir, "sequences.json")
+        self.cfg_path = os.path.join(self.dir, "sequences.cfg")
+        self.learned_path = os.path.join(self.dir, "learned.json")
+        self.data = store.load(self.store_path)
+        self.learned = learn.Learned(self.learned_path)
+        self.os_api = os_release_api(os_release)
+        self._cache = {}
+        self._seen_plugins = None
+
+    # --- plugin API ----------------------------------------------------
+    def api(self, status):
+        """The system's plugin API (printer.ad5x_plugins, else
+        os-release) as (major, minor), or None when unknown."""
+        v = parse_api((status.get("ad5x_plugins") or {}).get("api_version"))
+        return v or self.os_api
+
+    def read_only(self, status):
+        a = self.api(status)
+        return a is None or a < EDIT_API
+
+    def read_only_reason(self, status):
+        if not self.read_only(status):
+            return ""
+        a = self.api(status)
+        return READ_ONLY_TEXT % ("%d.%d" % a if a else "unknown")
+
+    def _use_for_cfg(self, status):
+        """The use switches written into sequences.cfg: the store's, all
+        off on a system known to be below API 1.13."""
+        a = self.api(status)
+        if a is not None and a < EDIT_API:
+            return {k: False for k in KINDS}
+        return store.uses(self.data)
+
+    # --- T0-T3: only when nothing else drives the tool changes -----------
+    def _plugins(self, status):
+        """printer.ad5x_plugins as last reported (status, else the last
+        one seen), or None when Klipper never reported it."""
+        ap = status.get("ad5x_plugins")
+        if isinstance(ap, dict) and "ifs_owner" in ap:
+            en = ap.get("enabled")
+            self._seen_plugins = {
+                "ifs_owner": ap.get("ifs_owner") or "",
+                "enabled": list(en) if isinstance(en, list) else None}
+        return self._seen_plugins
+
+    def _cfg_enabled(self, name):
+        """plugins.cfg enables it (for Klipper's next start); None when
+        plugins.cfg can't be read."""
+        try:
+            return navi.plugin_enabled(self.config_dir, name)
+        except OSError:
+            return None
+
+    def tool_clash(self, status):
+        """The plugin with its own T0-T3 that is enabled (now in Klipper,
+        or in plugins.cfg for the next start), or ""."""
+        ap = self._plugins(status) or {}
+        for n in TOOL_PLUGINS:
+            if n in (ap.get("enabled") or []) or self._cfg_enabled(n):
+                return n
+        return ""
+
+    def tools_blocked(self, status):
+        """Why sequences.cfg leaves T0-T3 out, or "" when it may define
+        them: only once Klipper has confirmed that no plugin drives the IFS
+        and no plugin with its own T0-T3 is enabled (unsure: left out)."""
+        clash = self.tool_clash(status)
+        if clash:
+            return CLASH_TEXT % (clash, clash, clash)
+        ap = self._plugins(status)
+        if ap is None:
+            return UNSURE_TEXT
+        if ap["enabled"] is None and any(
+                self._cfg_enabled(n) is None for n in TOOL_PLUGINS):
+            return UNSURE_TEXT      # neither Klipper nor plugins.cfg says
+        if ap["ifs_owner"]:
+            return OWNER_TEXT % ap["ifs_owner"]
+        return ""
+
+    def _generate(self, status):
+        return generate.generate(self.data, use=self._use_for_cfg(status),
+                                 with_tools=not self.tools_blocked(status))
+
+    def _require_edit(self, status):
+        if self.read_only(status):
+            raise SequenceError(self.read_only_reason(status))
+
+    # --- what the printer runs now --------------------------------------
+    def current(self, status):
+        cur = current.read(status, limits_from(status))
+        for k in KINDS:
+            if cur[k]["layout"] == "plugin":
+                cur[k]["sequence"] = copy.deepcopy(
+                    (self.data.get("default") or {}).get(k) or
+                    blocks.kiln_default(k))
+                cur[k]["note"] = ("The plugin's sequence is in use (its "
+                                  "switch is on).")
+        return cur
+
+    # --- files -------------------------------------------------------
+    def file_path(self, name):
+        if not isinstance(name, str) or not name or name.startswith("/") \
+                or ".." in name.split("/") or "\0" in name:
+            raise SequenceError("not a file in gcodes: %r" % (name,))
+        path = os.path.join(self.gcodes_dir, name)
+        real = os.path.realpath(path)
+        base = os.path.realpath(self.gcodes_dir)
+        if not real.startswith(base + os.sep) or not os.path.isfile(real):
+            raise SequenceError("no such file: %s" % (name,))
+        return real
+
+    def file_info(self, name, scan=True):
+        path = self.file_path(name)
+        st = os.stat(path)
+        key = (name, st.st_size, st.st_mtime, scan)
+        if key not in self._cache:
+            if len(self._cache) > 20:
+                self._cache.clear()
+            self._cache[key] = gcodefile.parse(path, scan=scan)
+        return copy.deepcopy(self._cache[key])
+
+    def list_files(self, files):
+        """files: [{"path", "size", "modified"}] (Moonraker's list)"""
+        out = []
+        for f in files:
+            name = f.get("path") or f.get("filename")
+            if not name or not name.lower().endswith((".gcode", ".gco", ".g")):
+                continue
+            st = "none"
+            if name in (self.data.get("files") or {}):
+                try:
+                    st = store.file_status(self.data, name,
+                                           self.file_info(name, scan=False))
+                except (SequenceError, OSError):
+                    st = "missing"
+            out.append({"path": name, "size": f.get("size"),
+                        "modified": f.get("modified"), "sequence": st})
+        out.sort(key=lambda x: -(x.get("modified") or 0))
+        saved = set(self.data.get("files") or {})
+        listed = set(x["path"] for x in out)
+        for name in sorted(saved - listed):
+            out.append({"path": name, "size": None, "modified": None,
+                        "sequence": "missing"})
+        return out
+
+    # --- state -------------------------------------------------------
+    def state(self, status):
+        cur = self.current(status)
+        defaults, source = store.effective(self.data, None, cur)
+        loaded = (status.get("gcode_macro _KILN_SEQ_FILES") or {}).get(
+            "generation")
+        ps = (status.get("print_stats") or {}).get("state", "")
+        api = self.api(status)
+        return {
+            "version": VERSION,
+            "catalog": blocks.catalog_for_ui(),
+            "kiln_defaults": blocks.kiln_default_set(),
+            "defaults": defaults, "default_source": source,
+            "current": cur,
+            "saved": {k: copy.deepcopy((self.data.get("default") or {}).get(
+                k)) for k in KINDS},
+            "use": store.uses(self.data),
+            "read_only": self.read_only(status),
+            "read_only_reason": self.read_only_reason(status),
+            "api_version": "%d.%d" % api if api else None,
+            "edit_api": "%d.%d" % EDIT_API,
+            "learned": self.learned.summary(),
+            "busy": is_busy(status),
+            "advanced": bool(self.data.get("advanced")),
+            "generation": int(self.data.get("generation", 0)),
+            "loaded_generation": loaded,
+            "restart_needed": loaded is None or
+            int(loaded) != int(self.data.get("generation", 0)),
+            "printing": ps in ("printing", "paused"),
+            "print_state": ps,
+            "lane": ifslane.lane(None, status.get("ifs"),
+                                 status.get("ifs_materials")),
+            "has_ifs": bool(status.get("ifs")),
+            "ifs_owner": (status.get("ad5x_plugins") or {}).get("ifs_owner")
+            or "",
+            "tool_clash": self.tool_clash(status),
+            "tools_blocked": self.tools_blocked(status),
+            "limits": limits_from(status),
+            "pause": PAUSE_TEXT,
+            "cancel_after": CANCEL_AFTER,
+            "notes": [self.data["broken"]] if self.data.get("broken") else [],
+            "estimates_note": "Times and filament are estimates: the "
+            "defaults were measured on one AD5X (constants.py); a block "
+            "this printer has run in 3 or more completed prints uses its "
+            "learned time",
+        }
+
+    def slots(self, info, status):
+        return ifslane.start_materials(info, status.get("ifs"),
+                                       status.get("ifs_materials"))
+
+    def ctx(self, info, status, change=None):
+        c = context(info, status, change)
+        c["learned"] = self.learned
+        return c
+
+    def file(self, name, status):
+        info = self.file_info(name)
+        seqs, source = store.effective(self.data, name, self.current(status))
+        change = first_change(info, status)
+        ctx = self.ctx(info, status)
+        return {
+            "name": name, "info": info,
+            "status": store.file_status(self.data, name, info),
+            "sequences": seqs, "source": source,
+            "runs": store.runs(self.data, name),
+            "change": change,
+            "slots": self.slots(info, status),
+            "lane": ifslane.lane(info, status.get("ifs"),
+                                 status.get("ifs_materials")),
+            "print": estimate.estimate_print(seqs, info, ctx),
+        }
+
+    # --- checking ----------------------------------------------------
+    def check(self, payload, status):
+        """{kind, sequence, filename?, change?} -> issues + estimate."""
+        kind = payload.get("kind")
+        limits = limits_from(status)
+        info = None
+        if payload.get("filename"):
+            info = self.file_info(payload["filename"])
+        try:
+            seq = blocks.normalize(payload.get("sequence"), kind, limits,
+                                   advanced=bool(self.data.get("advanced")))
+        except SequenceError as e:
+            return {"ok": False, "issues": [{
+                "level": "error", "rule": "value", "message": str(e),
+                "block": None}], "sequence": None}
+        issues = safety.check(seq, info, limits, self.slots(info, status))
+        out = {"ok": not safety.errors(issues), "issues": issues,
+               "sequence": seq}
+        if kind == "start":
+            ch = payload.get("change")
+            ctx = self.ctx(info, status, None if ch is None else bool(ch))
+            out["estimate"] = estimate.estimate_start(seq, ctx)
+            out["change"] = ctx["change"]
+            out["cancel"] = cancel_points(seq)
+        elif kind == "end":
+            out["estimate"] = estimate.estimate_end(seq, self.ctx(None,
+                                                                  status))
+        if info is not None:
+            seqs, _ = store.effective(self.data, payload["filename"],
+                                      self.current(status))
+            seqs[kind] = seq
+            out["print"] = estimate.estimate_print(
+                seqs, info, self.ctx(info, status))
+        return out
+
+    def _require_ok(self, seq, kind, info, status):
+        """The sequence normalized, or SequenceError with every error. A
+        file's start is checked against the IFS slots now (the material in
+        the nozzle sets the lowest extrusion temperature)."""
+        limits = limits_from(status)
+        seq = blocks.normalize(seq, kind, limits,
+                               advanced=bool(self.data.get("advanced")))
+        issues = safety.check(seq, info, limits, self.slots(info, status))
+        errs = safety.errors(issues)
+        if errs:
+            raise SequenceError("Not saved: " + " ".join(
+                e["message"] for e in errs))
+        return seq
+
+    # --- changes -----------------------------------------------------
+    def save(self, payload, status):
+        self._require_edit(status)
+        kind = payload.get("kind")
+        if kind not in KINDS:
+            raise SequenceError("unknown kind")
+        target = payload.get("target")
+        if target == "default":
+            # The default runs for any file: checked for a range of
+            # temperatures and both first-colour paths
+            seq = self._require_ok(payload.get("sequence"), kind, None,
+                                   status)
+            store.set_default(self.data, kind, seq, limits_from(status))
+        elif target == "file":
+            name = payload.get("filename")
+            info = self.file_info(name)
+            seq = self._require_ok(payload.get("sequence"), kind, info,
+                                   status)
+            store.set_file(self.data, name, info, kind, seq,
+                           limits_from(status))
+        else:
+            raise SequenceError("target: default or file")
+        return self.commit(status)
+
+    def reset(self, payload, status):
+        """Back to Kiln's default. Works in read-only mode too (it only
+        takes saved sequences away)."""
+        kind = payload.get("kind")
+        target = payload.get("target")
+        if target == "default":
+            kinds = KINDS if kind in (None, "all") else [kind]
+            for k in kinds:
+                store.set_default(self.data, k, None)
+        elif target == "file":
+            name = payload.get("filename")
+            if kind in (None, "all"):
+                store.drop_file(self.data, name)
+            else:
+                store.set_file(self.data, name, None, kind, None)
+        else:
+            raise SequenceError("target: default or file")
+        return self.commit(status)
+
+    def settings(self, payload, status):
+        """{"use": {kind: bool}, "advanced": bool}. A use switch turned on
+        with no saved default saves the printer's current sequence as the
+        default first (what runs stays what ran), which must pass the
+        safety rules like any saved sequence. Turning on needs API 1.13;
+        turning off always works."""
+        if "advanced" in payload:
+            if not isinstance(payload["advanced"], bool):
+                raise SequenceError("advanced: true or false")
+            self.data["advanced"] = payload["advanced"]
+        use = payload.get("use")
+        if use is not None:
+            if not isinstance(use, dict) or set(use) - set(KINDS) or \
+                    not all(isinstance(v, bool) for v in use.values()):
+                raise SequenceError("use: {start|swap|end: true or false}")
+            now = store.uses(self.data)
+            if any(v and not now[k] for k, v in use.items()):
+                self._require_edit(status)
+            clash = self.tool_clash(status)
+            if use.get("swap") and not now["swap"] and clash:
+                raise SequenceError(CLASH_TEXT % (clash, clash, clash))
+            cur = None
+            for k, v in use.items():
+                if v and not now[k] and not self.data["default"].get(k):
+                    cur = cur or self.current(status)
+                    c = cur[k]
+                    seq = c["sequence"] if c["layout"] not in (
+                        "other", "unknown", "plugin") else None
+                    seq = seq or blocks.kiln_default(k)
+                    try:
+                        seq = self._require_ok(seq, k, None, status)
+                    except SequenceError as e:
+                        raise SequenceError(
+                            "Can't use the printer's current %s as the "
+                            "default: %s Save a sequence as the default "
+                            "first." % (k, e))
+                    store.set_default(self.data, k, seq, limits_from(status))
+            self.data["use"] = dict(now, **use)
+            if self.data["use"] != now:
+                self.data["generation"] = int(
+                    self.data.get("generation", 0)) + 1
+        return self.commit(status)
+
+    def commit(self, status):
+        """Every saved sequence checked again, then the store and
+        sequences.cfg written (the cfg first: a failure leaves both old)."""
+        self.verify_all(status)
+        store.write_atomic(self.cfg_path, self._generate(status))
+        store.save(self.store_path, self.data)
+        return {"generation": self.data["generation"],
+                "restart_needed": True, "cfg": self.cfg_path}
+
+    def verify_all(self, status):
+        """The backend's own check of everything that goes into the cfg,
+        so a hand-edited sequences.json can't bring in a sequence the page
+        would have refused. A file's sequence is checked with the file's
+        material as the floor, not the IFS slots: they change with every
+        spool, and one file mapped to another slot today must not block
+        saving others or a reset (rule 7). The slots are checked when that
+        sequence is saved and when its print starts (print_start_check)."""
+        limits = limits_from(status)
+        for kind in KINDS:
+            seq = self.data["default"].get(kind)
+            if seq:
+                seq = blocks.normalize(seq, kind, limits, advanced=True)
+                errs = safety.errors(safety.check(seq, None, limits))
+                if errs:
+                    raise SequenceError("Default %s sequence: %s" % (
+                        kind, errs[0]["message"]))
+        for name, entry in (self.data.get("files") or {}).items():
+            for kind, seq in (entry.get("sequences") or {}).items():
+                seq = blocks.normalize(seq, kind, limits, advanced=True)
+                try:
+                    fi = self.file_info(name, scan=False)
+                except (SequenceError, OSError):
+                    # Gone from gcodes: kept, checked again when it is back
+                    continue
+                errs = safety.errors(safety.check(seq, fi, limits))
+                if errs:
+                    raise SequenceError("%s, %s sequence: %s" % (
+                        name, kind, errs[0]["message"]))
+
+    def ensure_cfg(self, status):
+        """At start: write sequences.cfg when it is missing (Klipper then
+        has KILN_SEQ_PRINT_START after its next restart). T0-T3 only when
+        Klipper confirmed nothing else drives them (tools_blocked): at
+        Moonraker's start it hasn't, so they are left out."""
+        if not os.path.exists(self.cfg_path):
+            store.write_atomic(self.cfg_path, self._generate(status))
+            return True
+        return False
+
+    def refresh_tools(self, status):
+        """When Klipper is ready: sequences.cfg rewritten when its T0-T3
+        no longer fit (bambufy-compat enabled since, or the IFS owner
+        changed, or now confirmed). A new generation: the page asks for
+        the restart that loads it. True when rewritten."""
+        try:
+            with open(self.cfg_path) as f:
+                have = "\n[gcode_macro T0]\n" in f.read()
+        except OSError:
+            return False
+        want = "\n[gcode_macro T0]\n" in self._generate(status)
+        if have == want:
+            return False
+        self.data["generation"] = int(self.data.get("generation", 0)) + 1
+        self.commit(status)
+        return True
+
+    def map_tool_gcode(self, payload, status):
+        ps = (status.get("print_stats") or {}).get("state", "")
+        if ps in ("printing", "paused"):
+            raise SequenceError("Not during a print: the tool map is for the next print")
+        try:
+            tool, slot = int(payload.get("tool")), int(payload.get("slot"))
+        except (TypeError, ValueError):
+            raise SequenceError("tool and slot: numbers")
+        count = int((status.get("ifs") or {}).get("channel_count") or 4)
+        if not 0 <= tool <= 3 or not 1 <= slot <= count:
+            raise SequenceError("tool 0-3, slot 1-%d" % count)
+        return "IFS_MAP_TOOL TOOL=%d SLOT=%d" % (tool, slot)
+
+    def on_file_moved(self, old, new):
+        if store.rename_file(self.data, old, new):
+            self.commit({})
+            return True
+        return False
+
+    # --- live start values ---------------------------------------------
+    def _live_starts(self):
+        """(name or None, start sequence) of every saved start that follows
+        PRINT_START's variables (the default: Kiln's when none is saved)."""
+        out = []
+        d = self.data["default"].get("start") or blocks.kiln_default("start")
+        if d.get("live"):
+            out.append((None, d))
+        for name, entry in sorted((self.data.get("files") or {}).items()):
+            seq = (entry.get("sequences") or {}).get("start")
+            if seq and seq.get("live"):
+                out.append((name, seq))
+        return out
+
+    def live_check(self, status):
+        """(values or None, problem text or ""): Kiln's PRINT_START
+        variables now, when every start that follows them passes the rules
+        with them (the default for a range of temperatures, a file's for
+        its own material). Otherwise None: the starts use their saved
+        values, which passed when they were saved."""
+        values = blocks.live_values(status.get("gcode_macro PRINT_START"))
+        if values is None:
+            return None, ""
+        limits = limits_from(status)
+        for name, seq in self._live_starts():
+            try:
+                seq = blocks.apply_live(blocks.normalize(
+                    seq, "start", limits, advanced=True), values)
+                fi = self.file_info(name, scan=False) if name else None
+            except (SequenceError, OSError):
+                continue
+            errs = safety.errors(safety.check(seq, fi, limits))
+            if errs:
+                return None, (
+                    "Kiln Sequences: with PRINT_START's variables as they are "
+                    "now, %s would break a safety rule (%s), so it runs with "
+                    "the values it was saved with. Change the variables "
+                    "back, or open it on the Kiln Sequences page and save "
+                    "it again." % ("your default start" if name is None else
+                                   "the start of " + name, errs[0]["message"]))
+        return values, ""
+
+    def live_gcode(self, status):
+        """(command, problem): the confirmed live values for Klipper
+        (_KILN_SEQ_FILES live, numbers only: soak_mode as 1 probe / 0
+        time), [] when there are none to confirm; None when Klipper hasn't
+        loaded the plugin's macros."""
+        if not isinstance((status.get("gcode_macro _KILN_SEQ_FILES") or {})
+                          .get("files"), dict):
+            return None, ""
+        values, problem = self.live_check(status)
+        nums = []
+        if values:
+            for name in blocks.LIVE_VARS:
+                v = values[name]
+                if name == "soak_mode":
+                    v = 1 if v == "probe" else 0
+                nums.append(generate._num(v))
+        return ("SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=live "
+                "VALUE=[%s]" % ",".join(nums)), problem
+
+    # --- is a file what its sequence was saved for? ---------------------
+    def _loaded_map(self, status):
+        """The per-file map Klipper has loaded (_KILN_SEQ_FILES.files),
+        else the store's (n numbered as generate.py does)."""
+        reg = status.get("gcode_macro _KILN_SEQ_FILES") or {}
+        files = reg.get("files")
+        if isinstance(files, dict):
+            return files
+        out = {}
+        for n, name in enumerate(sorted(self.data.get("files") or {}), 1):
+            e = self.data["files"][name]
+            out[name] = {"n": n, "fp": e.get("fingerprint", ""),
+                         "size": e.get("size")}
+        return out
+
+    def file_check(self, name, rec):
+        """"unchanged", "changed" or "missing" for one map entry."""
+        try:
+            path = self.file_path(name)
+        except SequenceError:
+            return "missing"
+        try:
+            fp = gcodefile.fingerprint(path)
+        except OSError:
+            return "missing"
+        return "unchanged" if rec.get("fp") and fp == rec.get("fp") \
+            else "changed"
+
+    def verified(self, status):
+        """The numbers of the loaded map's files that are unchanged since
+        their sequences were saved (the dispatcher's ok)."""
+        out = []
+        for name, rec in self._loaded_map(status).items():
+            if isinstance(rec, dict) and isinstance(rec.get("n"), int) and \
+                    self.file_check(name, rec) == "unchanged":
+                out.append(rec["n"])
+        return sorted(out)
+
+    def ok_gcode(self, status):
+        """The command that tells Klipper which files are unchanged, or
+        None when Klipper hasn't loaded the plugin's macros. Numbers only:
+        nothing in it needs quoting."""
+        if not isinstance((status.get("gcode_macro _KILN_SEQ_FILES") or {})
+                          .get("files"), dict):
+            return None
+        return "SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=ok " \
+            "VALUE=[%s]" % ",".join(str(n) for n in self.verified(status))
+
+    def print_start_check(self, name, status):
+        """At print start: {"status": "none" (no own sequence, or none in
+        use) | "unchanged" | "changed" | "missing", "own": bool (its own
+        sequence runs), "message": warning text or None}. A changed or
+        missing file runs the default sequence; the message says so."""
+        reg = status.get("gcode_macro _KILN_SEQ_FILES") or {}
+        if isinstance(reg.get("files"), dict):
+            in_use = any(reg.get("use_" + k) for k in KINDS)
+        else:
+            in_use = any(store.uses(self.data).values())
+        rec = self._loaded_map(status).get(name or "")
+        if not in_use or not isinstance(rec, dict):
+            return {"status": "none", "own": False, "message": None}
+        st = self.file_check(name, rec)
+        if st == "unchanged":
+            return {"status": st, "own": True, "message": None}
+        why = "was changed (re-sliced or replaced)" if st == "changed" \
+            else "can't be found in the G-code files"
+        return {"status": st, "own": False, "message": (
+            "Kiln Sequences: %s %s since its own sequence was saved: this "
+            "print uses the default sequence. Open the file on the Kiln "
+            "Sequences page and save its sequence again." % (name, why))}
+
+    # --- learned times -------------------------------------------------
+    @staticmethod
+    def clear_gcode(mark):
+        """The command that clears the mark log Moonraker just read
+        (_KILN_SEQ_MARK log, run): only if no new start began since (run
+        unchanged), so a quick next print keeps its first marks. A macro
+        from before run existed gets the plain clear."""
+        run = (mark or {}).get("run")
+        if isinstance(run, int) and not isinstance(run, bool):
+            return "_KILN_SEQ_MARK CLEAR=%d" % run
+        return "SET_GCODE_VARIABLE MACRO=_KILN_SEQ_MARK VARIABLE=log VALUE=[]"
+
+    def on_print_done(self, log, completed):
+        """A print ended: learn its block times when it completed."""
+        n = self.learned.add_print(log) if completed else 0
+        if n:
+            self.learned.save()
+        return n
+
+    def reset_learned(self):
+        self.learned.reset()
+        self.learned.save()
+        return self.learned.summary()

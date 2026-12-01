@@ -1,0 +1,135 @@
+# Kiln Sequences
+
+A Kiln OS plugin. You see and edit the printer's macro sequences on a
+page: the print start, the IFS colour change and the print end, built from
+blocks. Each block shows its estimated time and filament. Save the result
+as the default for every print, or for one G-code file.
+
+Switching the plugin on changes nothing for your prints. The page opens on
+what the printer runs now (read from its macros: Kiln v1.2's start, or
+v1.1's), and what you save runs only once you switch it on, one switch
+per sequence.
+
+- **Start:** home, heat (bed or nozzle, with or without a wait), bed heat
+  soak, park in the purge box, purge, brush, first-colour change, Z check,
+  bed mesh, prime line, wait, and custom G-code (advanced switch). Kiln's
+  own v1.2 start is the default, block for block, and "Reset to Kiln's
+  default" is always there.
+- **Colour change:** the flush, purge rounds and purge/prime of every T0-T3.
+- **End:** park, heaters off, fan off, motors off, wait, custom.
+- **IFS lane:** what's in the nozzle, which slot each of the file's tools
+  loads, and a warning when the slot holds another colour or material
+  than the file wants. "Map T0 to slot 3" fixes the tool map for the next
+  print.
+- **Whole print:** start, colour changes and end on one timeline with the
+  colour in the nozzle under it, and the overhead (time and filament
+  outside the model).
+- **Cancel and pause** are shown read-only: what a cancel does at each
+  step.
+
+The page refuses unsafe sequences, and so does the printer side before it
+writes anything:
+
+- moving before homing;
+- extruding with a nozzle that may be too cold for the material, including
+  the material of the IFS slot it loads (a PETG slot for a PLA file at
+  205 C is refused);
+- probing with a hot nozzle;
+- a prime line or print with no Z check or mesh before it;
+- a soak before the bed is hot;
+- waits that can never end;
+- values outside the printer's limits.
+
+## Use it
+
+1. Install and switch it on. From the console:
+   `INSTALL_PLUGIN NAME=sequences ENABLE=1` once it is in the catalog. By
+   hand: clone it as `/data/ad5x/plugins/sequences`, then
+   `ENABLE_PLUGIN NAME=sequences`.
+2. Open the page:
+   - **Mainsail:** "Sequences" in the menu.
+   - **Fluidd:** press the `KILN_SEQUENCES` macro. The console shows the
+     link, `http://<printer-ip>/server/kiln_sequences/ui`.
+   - Or open that address on a phone.
+3. Pick a file (or upload one), or keep "Default". Edit the blocks, then
+   save for this file or as the default.
+4. **Apply** restarts Klipper so it reads the new macros. This is never
+   done during a print.
+5. Settings > **Use my print start** / **Use my colour change** / **Use my
+   print end**. All three are off after install: until then Kiln's own
+   `PRINT_START`, T0-T3 and `PRINT_END` run, whatever you saved. With one
+   on, that macro (and zMod's `START_PRINT`, which calls `PRINT_START`)
+   runs your default and each file's own. With no default saved yet, the
+   printer's current one is saved as your default first. The slicer can
+   also call `KILN_SEQ_PRINT_START BED=... EXTRUDER=... TOOL=...` directly.
+   **Use my colour change** can't be turned on while the `bambufy-compat`
+   plugin is enabled: its own T0-T3 run every colour change then.
+
+Values you didn't change in the editor (standby and brush temperatures,
+retract, bed speed and lift, the Z at the purge box, the soak settings)
+keep following Kiln's `PRINT_START` variables, so a change in `local.cfg`
+still applies with your start on. Moonraker checks them against the
+safety rules whenever Klipper starts; if they would break one, your start
+runs with the values it was saved with, and Fluidd / Mainsail show why.
+
+**Apply** and turning a switch on take effect after Klipper restarts; the
+page only restarts it while the printer is idle.
+
+A file's own sequence is matched by its name and checked against the
+file's fingerprint: Moonraker checks it whenever a file changes and again
+when the print starts. If you slice the file again, the page shows
+"saved for an older version of this file", and the print uses the default
+for it, with a console line and a warning in Fluidd / Mainsail, until you
+save again.
+
+Times and filament are **estimates**. The defaults were measured on one
+AD5X (2026-12-01, `python/kiln_sequences_lib/constants.py`). Every
+printer learns its own: after 3 completed prints that ran these sequences,
+a block uses this printer's median time, and the page says "learned (n
+prints)" instead of "default". Settings > **Reset learned times** forgets
+them.
+
+## Files
+
+- `printer_data/config/kiln-sequences/sequences.json`: your sequences
+- `printer_data/config/kiln-sequences/learned.json`: this printer's
+  learned block times (small, at most 100 entries)
+- `printer_data/config/kiln-sequences/sequences.cfg`: the generated
+  macros Klipper reads (don't edit)
+- `printer_data/config/.theme/navi.json`: Mainsail's menu entry (yours
+  are kept)
+
+## Remove it
+
+`DISABLE_PLUGIN NAME=sequences`. This removes the Mainsail menu entry, and
+Kiln's own sequences run again after the restart (if a use switch was on). To delete it:
+`REMOVE_PLUGIN NAME=sequences`, plus the `kiln-sequences` folder in the
+config directory if you don't want to keep your sequences.
+
+## Works with
+
+Kiln OS with plugin API 1.13 (Kiln OS v1.2) for editing: the generated
+start calls Kiln's print start helpers, which 1.13 makes public. On 1.12
+it loads and shows the printer's sequences read-only, with a message. The
+printer side is only `gcode_macro` sections, so it runs the same on Python
+klippy and on kiln-host.
+
+## Login
+
+No login of its own, like Mainsail and Fluidd: the page's API uses
+Moonraker's, which on Kiln trusts the local network unless you turn
+Moonraker's login on.
+
+## Develop
+
+- `python3 tests/test_*.py`: offline tests. `test_page.py` and
+  `test_rules_js.py` need `node`.
+- `KILN_TOOLS=<kiln-os>/tools python3 tests/test_plugin.py`: loads the
+  plugin through Kiln's plugin manager.
+- `tests/emu_klippy_batch.sh <kiln-os tree with the v1.2 start>`: real
+  klippy in batch mode with the Kiln config, and kiln-host's config check.
+- `tools/dev_server.py`: the page on the laptop with sample data (a v1.2
+  printer; `--api 1.12` for the read-only page), at
+  http://127.0.0.1:7125/server/kiln_sequences/ui.
+
+Design: `docs/design.md`. GPLv3.
