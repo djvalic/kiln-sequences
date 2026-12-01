@@ -1,6 +1,36 @@
 # Changelog
 
-## 0.2.0 (Unreleased)
+## 0.2.1 (Unreleased)
+
+- First colour with a set flush: the generated start calls
+  `_PRINT_START_TOOL CHANNEL=<slot> FLUSH=<mm>` (plugin API 1.13, Kiln OS
+  v1.2.0-rc1, passes `FLUSH=` on to `IFS_SWAP`) instead of `IFS_SWAP`
+  itself, so a `_PRINT_START_TOOL` of yours in `local.cfg` runs with a
+  set flush too (it gets `FLUSH=` and may ignore it). The block's help
+  says so; docs/design.md "Kiln side needed" lists the helpers as
+  available. No direct `IFS_SWAP` path is left: the generated start only
+  runs from 1.13.
+- File modes: `sequences.cfg`, `sequences.json`, `learned.json` and
+  Mainsail's `.theme/navi.json` are written 0644 (they were 0600, from
+  the temporary file of the atomic write), a folder the plugin creates
+  0755, whatever Moonraker's umask (Kiln issue #31: config files readable
+  by klipper and www-data). Files v0.2.0 wrote 0600 become 0644 when
+  Moonraker starts; other mode bits of an existing file are kept.
+- Read-only message: it says who reported which plugin API. From 1.13
+  Klipper names its host (`printer.ad5x_plugins.host`): "Klipper runs on
+  kiln-host (Kiln's Rust Klipper host), which reports plugin API 1.12."
+  When os-release has a higher version (kiln-host in Kiln OS
+  v1.2.0-rc1/rc2 reports 1.12 on a 1.13 system, fixed in rc3), it adds
+  that version and says to switch back to Python klippy or update.
+  Settings shows the source next to the version (`state.api_source`).
+- Tests: the set flush through `_PRINT_START_TOOL` (also through Kiln's
+  own macro with `KILN_OS=`), file modes under umask 077 and the repair
+  of 0600 files, the read-only message per host and source (backend and
+  page); the batch-mode klippy run gains a set-flush case (eight prints).
+- tools/dev_server.py: `--host klippy|kiln-host` and `--os-api X.Y`.
+- Wording: "maintainer" in the docs and comments.
+
+## 0.2.0 (2026-12-01)
 
 The design decisions of 2026-12-01 (docs/design.md, "Design decisions").
 
@@ -62,7 +92,7 @@ The design decisions of 2026-12-01 (docs/design.md, "Design decisions").
   with nothing to change owes no retraction (the prime line pushed 3 mm
   into a full nozzle); a Wait block has a cancel point after it (also in
   the cancel texts). Regression tests for all three.
-- bambufy-compat (owner's decision): while it is enabled, "Use my colour
+- bambufy-compat (maintainer's decision): while it is enabled, "Use my colour
   change" is refused in the backend and on the page with the reason, and
   T0-T3 are never generated. Enabled later with the switch on: when
   Klipper is ready sequences.cfg is rewritten without them (Moonraker

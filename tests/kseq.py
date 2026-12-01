@@ -148,7 +148,7 @@ def steps(lines):
             continue
         if cmd == "_PRINT_START_TOOL" or cmd == "IFS_SWAP":
             # either way the first colour's load (v1.2 and the plugin call
-            # _PRINT_START_TOOL; a set flush calls IFS_SWAP)
+            # _PRINT_START_TOOL, the plugin with FLUSH= for a set flush)
             ch = re.search(r"CHANNEL=(\d+)", ln).group(1)
             out.append("SWAP %s" % ch)
             continue

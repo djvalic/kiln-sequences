@@ -327,13 +327,16 @@ def start_block_lines(b, settings, i=0, live=()):
         # Only when the first colour changes (change implies ifs_load), so
         # a swap with nothing to do leaves no mark (learn.py would take its
         # instant for a colour change's time) and a _PRINT_START_TOOL of
-        # the user's never runs for nothing. Through _PRINT_START_TOOL as
-        # v1.2's start, so a local.cfg version of it still applies; a set
-        # flush needs IFS_SWAP's FLUSH=, which _PRINT_START_TOOL doesn't take.
-        if p["flush"] == "auto":
-            load = "_PRINT_START_TOOL CHANNEL={chan}"
-        else:
-            load = "IFS_SWAP CHANNEL={chan} FLUSH=%d" % p["flush"]
+        # the user's never runs for nothing. Always through
+        # _PRINT_START_TOOL as v1.2's start, so a local.cfg version of it
+        # still applies; a set flush as its FLUSH=, which plugin API 1.13
+        # passes on to IFS_SWAP (docs/plugin-api.md, "Print start helpers").
+        # No direct IFS_SWAP path is kept: this start only runs from 1.13
+        # (service._use_for_cfg turns the switches off below it, and it
+        # calls the other 1.13 helpers anyway).
+        load = "_PRINT_START_TOOL CHANNEL={chan}"
+        if p["flush"] != "auto":
+            load += " FLUSH=%d" % p["flush"]
         out = ["{% if change %}"] + ["  " + x for x in out] + [
             "  " + load, "  _PRINT_START_CHECK", "{% endif %}"]
     elif t == "zcheck":

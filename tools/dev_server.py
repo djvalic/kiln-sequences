@@ -4,10 +4,12 @@
 component, from python/kiln_sequences_lib, with a stand-in printer status
 (tests/fixtures/sample_status.json: an IFS with the tool-map mistake of
 2026-12-01, T0 mapped to a magenta PETG slot; plugin API 1.13, --api 1.12
-shows the read-only page) and the fixture G-code files. Nothing is sent
-anywhere; Apply and map_tool only answer.
+shows the read-only page; --host kiln-host --os-api 1.13 with --api 1.12
+shows kiln-host of v1.2.0-rc1/rc2, which reports 1.12) and the fixture
+G-code files. Nothing is sent anywhere; Apply and map_tool only answer.
 
 usage: tools/dev_server.py [--port 7125] [--dir WORKDIR] [--api 1.12]
+                           [--host klippy|kiln-host] [--os-api 1.13]
 Then open http://127.0.0.1:7125/server/kiln_sequences/ui
 """
 import argparse
@@ -140,6 +142,10 @@ def main():
     ap.add_argument("--port", type=int, default=7125)
     ap.add_argument("--dir", help="work directory (default: a new temp one)")
     ap.add_argument("--api", help="plugin API the stand-in printer reports")
+    ap.add_argument("--host", choices=("klippy", "kiln-host"),
+                    help="the Klipper host it reports (1.13 on)")
+    ap.add_argument("--os-api", help="AD5X_PLUGIN_API in a stand-in "
+                    "os-release (default: none)")
     a = ap.parse_args()
     work = a.dir or tempfile.mkdtemp(prefix="kiln-seq-dev-")
     cfg = os.path.join(work, "config")
@@ -154,8 +160,15 @@ def main():
         status = json.load(f)
     if a.api:
         status["ad5x_plugins"]["api_version"] = a.api
+    if a.host:
+        status["ad5x_plugins"]["host"] = a.host
     status["configfile"]["settings"].update(kiln_v12_macros(fx))
-    svc = svc_mod.Service(cfg, gc, os_release=os.path.join(work, "none"))
+    osr = os.path.join(work, "none")
+    if a.os_api:
+        osr = os.path.join(work, "os-release")
+        with open(osr, "w") as f:
+            f.write('NAME="Kiln OS"\nAD5X_PLUGIN_API="%s"\n' % a.os_api)
+    svc = svc_mod.Service(cfg, gc, os_release=osr)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(svc, status))
     print("http://127.0.0.1:%d/server/kiln_sequences/ui  (work dir %s)" % (
         a.port, work), flush=True)

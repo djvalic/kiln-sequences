@@ -168,7 +168,8 @@ class DefaultMatchesKiln(unittest.TestCase):
 
     def test_first_colour_through_print_start_tool(self):
         """As v1.2: _PRINT_START_TOOL CHANNEL=<the tool map's slot>, so a
-        local.cfg version applies; IFS_SWAP itself only for a set flush."""
+        local.cfg version applies; a set flush too, as its FLUSH= (plugin
+        API 1.13), never IFS_SWAP directly."""
         pr = kseq.printer_state(change=True, tool_map={"0": 3, "1": 2,
                                                        "2": 1, "3": 4})
         lines = kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
@@ -184,8 +185,38 @@ class DefaultMatchesKiln(unittest.TestCase):
         store.set_default(d, "start", seq)
         lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
                             pr, PARAMS)
-        self.assertIn("IFS_SWAP CHANNEL=3 FLUSH=120", lines)
-        self.assertNotIn("_PRINT_START_TOOL CHANNEL=3", lines)
+        self.assertIn("_PRINT_START_TOOL CHANNEL=3 FLUSH=120", lines)
+        self.assertFalse([x for x in lines if x.startswith("IFS_SWAP")])
+        i = lines.index("_PRINT_START_TOOL CHANNEL=3 FLUSH=120")
+        self.assertEqual(lines[i + 1], "_PRINT_START_CHECK")
+        # 0 is a set flush as well (Kiln: "0 or more")
+        [b for b in seq["blocks"] if b["type"] == "swap"][0]["params"][
+            "flush"] = 0
+        store.set_default(d, "start", seq)
+        lines = kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        self.assertIn("_PRINT_START_TOOL CHANNEL=3 FLUSH=0", lines)
+
+    def test_flush_reaches_ifs_swap_through_kiln(self):
+        """Kiln 1.13's own _PRINT_START_TOOL (KILN_OS=<kiln-os checkout>,
+        klipper/macros/print_start.cfg) turns the generated call into
+        IFS_SWAP CHANNEL= FLUSH=, and without a flush into the plain swap."""
+        kiln = os.environ.get("KILN_OS")
+        if not kiln:
+            self.skipTest("KILN_OS not set")
+        cfg = os.path.join(os.path.expanduser(kiln), "klipper", "macros",
+                           "print_start.cfg")
+        with open(cfg) as f:
+            kcp = kseq.read_cfg(f.read())
+        sec = "gcode_macro _PRINT_START_TOOL"
+        if "FLUSH" not in kcp.get(sec, "gcode"):
+            self.skipTest("this Kiln OS's _PRINT_START_TOOL has no FLUSH=")
+        for call, want in (("CHANNEL=3 FLUSH=120", "IFS_SWAP CHANNEL=3 FLUSH=120"),
+                           ("CHANNEL=3 FLUSH=0", "IFS_SWAP CHANNEL=3 FLUSH=0"),
+                           ("CHANNEL=3", "IFS_SWAP CHANNEL=3")):
+            params = dict(w.split("=", 1) for w in call.split())
+            lines = kseq.render(kcp, sec, kseq.printer_state(), params)
+            self.assertEqual(lines, [want])
 
     def test_bad_parameters_refused_alike(self):
         for params in ({"BED": "[bed_temperature]", "EXTRUDER": 220},

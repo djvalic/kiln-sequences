@@ -83,11 +83,27 @@ def load(path):
     return out
 
 
+# File modes. Kiln's rule for files in the config folder: readable by
+# klipper and www-data (umask 022, Kiln issue #31). mkstemp makes its file
+# 0600, so the mode is set before the rename: 0644 for a new file, and an
+# existing one keeps its own bits plus 0644 (an older plugin version wrote
+# 0600, which this repairs). A folder this creates is 0755.
+FILE_MODE = 0o644
+DIR_MODE = 0o755
+
+
 def write_atomic(path, text):
     d = os.path.dirname(path)
-    os.makedirs(d, exist_ok=True)
+    if not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, DIR_MODE)
+    try:
+        mode = (os.stat(path).st_mode & 0o777) | FILE_MODE
+    except FileNotFoundError:
+        mode = FILE_MODE
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w") as f:
             f.write(text)
             f.flush()
@@ -99,6 +115,24 @@ def write_atomic(path, text):
         except OSError:
             pass
         raise
+
+
+def make_readable(path, dir_too=False):
+    """An existing file (and with dir_too its folder) gets the read bits
+    of FILE_MODE (DIR_MODE) added, its other bits kept: what an older
+    version wrote 0600 is readable at the next start. Missing or not
+    changeable: left alone. True when a mode changed."""
+    changed = False
+    for p, want in ([(os.path.dirname(path), DIR_MODE)] if dir_too else []) \
+            + [(path, FILE_MODE)]:
+        try:
+            m = os.stat(p).st_mode & 0o777
+            if m | want != m:
+                os.chmod(p, m | want)
+                changed = True
+        except OSError:
+            pass        # missing, or not ours to change: left as it is
+    return changed
 
 
 def save(path, data):

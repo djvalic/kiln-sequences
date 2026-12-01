@@ -3,7 +3,8 @@
 a free port, a temp folder) and tests/page_smoke.js in node with a stand-in
 DOM, through every tab for the default and each fixture file, on plugin API
 1.13 (editing: the use switches, "default" / learned labels, the printer's
-current sequence) and 1.12 (read-only, with the reason). Needs node;
+current sequence) and 1.12 (read-only, with the reason; also as
+kiln-host of Kiln OS v1.2.0-rc1/rc2 reports it on a 1.13 system). Needs node;
 skipped without it. PAGE_SHOTS=<file> keeps the text of each tab.
 
 usage: python3 tests/test_page.py
@@ -46,13 +47,22 @@ class Page(unittest.TestCase):
         self.assertIn("This Kiln OS has plugin API 1.12", out)
         self.assertIn("Editing needs plugin API 1.13", out)
 
-    def smoke(self, api=None):
+    def test_read_only_kiln_host(self):
+        # kiln-host of Kiln OS v1.2.0-rc1/rc2 reports 1.12 on a 1.13 system:
+        # the message says which host reported what
+        out = self.smoke("1.12", ["--host", "kiln-host", "--os-api", "1.13"])
+        self.assertIn("Klipper runs on kiln-host (Kiln's Rust Klipper host), "
+                      "which reports plugin API 1.12", out)
+        self.assertIn("This Kiln OS itself has 1.13", out)
+        self.assertIn("plugin API 1.12 from kiln-host", out)
+
+    def smoke(self, api=None, extra=()):
         port = free_port()
         work = tempfile.mkdtemp()
         srv = subprocess.Popen(
             [sys.executable, os.path.join(PLUGIN, "tools", "dev_server.py"),
              "--port", str(port), "--dir", work] +
-            (["--api", api] if api else []),
+            (["--api", api] if api else []) + list(extra),
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             url = "http://127.0.0.1:%d" % port

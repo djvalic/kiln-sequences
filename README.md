@@ -99,6 +99,8 @@ them.
 - `printer_data/config/.theme/navi.json`: Mainsail's menu entry (yours
   are kept)
 
+They are written readable for Klipper and the web interface (0644).
+
 ## Remove it
 
 `DISABLE_PLUGIN NAME=sequences`. This removes the Mainsail menu entry, and
@@ -112,7 +114,9 @@ Kiln OS with plugin API 1.13 (Kiln OS v1.2) for editing: the generated
 start calls Kiln's print start helpers, which 1.13 makes public. On 1.12
 it loads and shows the printer's sequences read-only, with a message. The
 printer side is only `gcode_macro` sections, so it runs the same on Python
-klippy and on kiln-host.
+klippy and on kiln-host. kiln-host in Kiln OS v1.2.0-rc1 and rc2 reports
+plugin API 1.12 by mistake (fixed in rc3): there the page is read-only and
+says which host reported which version.
 
 ## Login
 
@@ -129,7 +133,8 @@ Moonraker's login on.
 - `tests/emu_klippy_batch.sh <kiln-os tree with the v1.2 start>`: real
   klippy in batch mode with the Kiln config, and kiln-host's config check.
 - `tools/dev_server.py`: the page on the laptop with sample data (a v1.2
-  printer; `--api 1.12` for the read-only page), at
+  printer; `--api 1.12` for the read-only page, with `--host kiln-host
+  --os-api 1.13` as kiln-host of v1.2.0-rc1/rc2 reports it), at
   http://127.0.0.1:7125/server/kiln_sequences/ui.
 
 Design: `docs/design.md`. GPLv3.

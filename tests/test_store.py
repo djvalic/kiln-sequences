@@ -17,7 +17,7 @@ file.
   default when there is none; v0.1's "takeover" reads as all on.
 - Below plugin API 1.13 (decision 2): read-only, with the reason; saving
   and turning a switch on are refused, a reset and turning off work.
-- bambufy-compat (owner, 2026-12-01): while it is enabled the colour change
+- bambufy-compat (maintainer, 2026-12-01): while it is enabled the colour change
   switch is refused with the reason, and T0-T3 are never generated, also
   when it is enabled later with the switch on (sequences.cfg is rewritten
   when Klipper is ready, the page says why). T0-T3 only when Klipper
@@ -25,6 +25,10 @@ file.
   Moonraker's start: left out).
 - Live start values: Kiln's PRINT_START variables are confirmed to Klipper
   only when every start that follows them passes the rules with them.
+- File modes (Kiln issue #31: config files readable by klipper and
+  www-data): sequences.cfg, sequences.json, learned.json and navi.json are
+  written 0644 and a new folder 0755, whatever the umask; files an older
+  version wrote 0600 become 0644 at the next start; other bits are kept.
 
 usage: python3 tests/test_store.py
 """
@@ -497,6 +501,63 @@ class ReadOnly(unittest.TestCase):
                       os_release=os.path.join(self.d, "none"))
         self.assertTrue(svc.read_only({}))          # unknown: read-only
 
+    def test_reason_names_who_reported(self):
+        """The read-only message says which host (or os-release) reported
+        which version: kiln-host of Kiln OS v1.2.0-rc1/rc2 says 1.12 on a
+        1.13 system, and testers see why."""
+        p = os.path.join(self.d, "os-release")
+        with open(p, "w") as f:
+            f.write('AD5X_PLUGIN_API="1.13"\n')
+        svc = Service(self.svc.config_dir, self.svc.gcodes_dir, os_release=p)
+        st = dict(self.st, ad5x_plugins=dict(self.st["ad5x_plugins"],
+                                             host="kiln-host"))
+        r = svc.state(st)
+        self.assertTrue(r["read_only"])
+        self.assertEqual(r["api_source"], "kiln-host")
+        self.assertIn("Klipper runs on kiln-host (Kiln's Rust Klipper host), "
+                      "which reports plugin API 1.12.", r["read_only_reason"])
+        self.assertIn("This Kiln OS itself has 1.13 (/usr/lib/os-release",
+                      r["read_only_reason"])
+        self.assertIn("Editing needs plugin API 1.13", r["read_only_reason"])
+        # Python klippy reporting 1.12: named, no kiln-host note
+        st["ad5x_plugins"]["host"] = "klippy"
+        r = svc.read_only_reason(st)
+        self.assertIn("Klipper runs on Python klippy, which reports plugin "
+                      "API 1.12.", r)
+        self.assertNotIn("kiln-host", r)
+        # kiln-host on a system that is 1.12 too: no "by mistake"
+        st["ad5x_plugins"]["host"] = "kiln-host"
+        with open(p, "w") as f:
+            f.write('AD5X_PLUGIN_API="1.12"\n')
+        r = Service(self.svc.config_dir, self.svc.gcodes_dir,
+                    os_release=p).read_only_reason(st)
+        self.assertIn("kiln-host", r)
+        self.assertNotIn("by mistake", r)
+        # Before 1.13 Klipper has no host field
+        r = self.svc.read_only_reason(self.st)
+        self.assertIn("This Kiln OS has plugin API 1.12 (as Klipper "
+                      "reports it).", r)
+        self.assertEqual(self.svc.api_source(self.st), "klipper")
+        # Only os-release
+        st = {"ad5x_plugins": {"ifs_owner": "", "enabled": []}}
+        with open(p, "w") as f:
+            f.write('AD5X_PLUGIN_API="1.12"\n')
+        svc = Service(self.svc.config_dir, self.svc.gcodes_dir, os_release=p)
+        self.assertEqual(svc.api_source(st), "os-release")
+        self.assertIn("1.12 (/usr/lib/os-release; Klipper hasn't reported",
+                      svc.read_only_reason(st))
+        # Nothing known
+        svc0 = Service(self.svc.config_dir, self.svc.gcodes_dir,
+                       os_release=os.path.join(self.d, "none"))
+        self.assertEqual(svc0.api_source(st), "")
+        self.assertIn("unknown", svc0.read_only_reason(st))
+        # 1.13 from kiln-host (rc3 on): editable, no message
+        st = dict(self.st, ad5x_plugins=dict(self.st["ad5x_plugins"],
+                                             api_version="1.13",
+                                             host="kiln-host"))
+        self.assertFalse(svc.read_only(st))
+        self.assertEqual(svc.read_only_reason(st), "")
+
 
 class Lane(unittest.TestCase):
     def setUp(self):
@@ -559,6 +620,73 @@ class Lane(unittest.TestCase):
         st["print_stats"]["state"] = "printing"
         with self.assertRaises(blocks.SequenceError):
             svc.map_tool_gcode({"tool": 0, "slot": 3}, st)
+
+
+class FileModes(unittest.TestCase):
+    """mkstemp makes 0600 files: v0.2.0 left sequences.cfg -rw------- on
+    the printer. Run with umask 077 so nothing comes from the umask."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.old_umask = os.umask(0o077)
+        self.st = kseq.load_status()
+        self.svc = Service(os.path.join(self.d, "config"),
+                           os.path.join(self.d, "gcodes"))
+
+    def tearDown(self):
+        os.umask(self.old_umask)
+        shutil.rmtree(self.d)
+
+    def mode(self, p):
+        return oct(os.stat(p).st_mode & 0o777)
+
+    def test_written_0644(self):
+        self.svc.commit(self.st)
+        self.assertEqual(self.mode(self.svc.cfg_path), "0o644")
+        self.assertEqual(self.mode(self.svc.store_path), "0o644")
+        self.assertEqual(self.mode(self.svc.dir), "0o755")
+        self.svc.learned.add("home", 30.0)
+        self.svc.learned.save()
+        self.assertEqual(self.mode(self.svc.learned_path), "0o644")
+        cfg = self.svc.config_dir
+        self.assertEqual(navi.add(cfg), "added")
+        self.assertEqual(self.mode(navi.path_for(cfg)), "0o644")
+        self.assertEqual(self.mode(os.path.dirname(navi.path_for(cfg))),
+                         "0o755")
+        # No temp file left behind
+        self.assertFalse([f for f in os.listdir(self.svc.dir)
+                          if f.startswith(".tmp-")])
+
+    def test_rewrite_repairs_0600_keeps_other_bits(self):
+        self.svc.commit(self.st)
+        os.chmod(self.svc.cfg_path, 0o600)
+        os.chmod(self.svc.store_path, 0o664)
+        self.svc.commit(self.st)
+        self.assertEqual(self.mode(self.svc.cfg_path), "0o644")
+        self.assertEqual(self.mode(self.svc.store_path), "0o664")
+
+    def test_start_repairs_0600(self):
+        """What v0.2.0 left: at Moonraker's start (ensure_cfg) the files
+        become readable without being rewritten."""
+        self.svc.commit(self.st)
+        self.svc.learned.add("home", 30.0)
+        self.svc.learned.save()
+        for p in (self.svc.cfg_path, self.svc.store_path,
+                  self.svc.learned_path):
+            os.chmod(p, 0o600)
+        os.chmod(self.svc.dir, 0o700)
+        with open(self.svc.cfg_path) as f:
+            before = f.read()
+        self.assertFalse(self.svc.ensure_cfg({}))       # not rewritten
+        with open(self.svc.cfg_path) as f:
+            self.assertEqual(f.read(), before)
+        for p in (self.svc.cfg_path, self.svc.store_path,
+                  self.svc.learned_path):
+            self.assertEqual(self.mode(p), "0o644", p)
+        self.assertEqual(self.mode(self.svc.dir), "0o755")
+        self.assertFalse(store.make_readable(self.svc.cfg_path))
+        self.assertFalse(store.make_readable(
+            os.path.join(self.d, "missing")))
 
 
 class Navi(unittest.TestCase):

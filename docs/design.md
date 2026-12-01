@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.2)
+# Kiln Sequences: design (v0.2.1)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -46,6 +46,20 @@ as `macro-pack` / `kiln-macro-pack`). As an official Kiln plugin it uses
 - **Where the version comes from:** `printer.ad5x_plugins.api_version`,
   else `AD5X_PLUGIN_API` in `/usr/lib/os-release`. When neither is known,
   the page is read-only, but the cfg keeps the stored switches.
+- **Who reported it** (`service.api_source`, `state.api_source`): the
+  read-only message starts with it, and Settings shows it next to the
+  version.
+  - From 1.13 Klipper also reports its host (`printer.ad5x_plugins.host`,
+    `klippy` or `kiln-host`): "Klipper runs on kiln-host (Kiln's Rust
+    Klipper host), which reports plugin API 1.12."
+  - kiln-host in Kiln OS v1.2.0-rc1 and rc2 reports 1.12 on a 1.13
+    system (fixed in rc3). When os-release has a higher version than
+    kiln-host reports, the message adds "This Kiln OS itself has 1.13
+    (/usr/lib/os-release, what Python klippy reports) ...", and says to
+    switch back to Python klippy or update. Klipper's word still decides:
+    the page stays read-only there.
+  - Before 1.13 there is no host field: "This Kiln OS has plugin API 1.12
+    (as Klipper reports it)." Only os-release, or nothing: said so.
 
 ## Screens
 
@@ -179,7 +193,7 @@ are off after install.
 The colour change switch replaces T0-T3 only when nothing else drives
 the tool changes (`Service.tools_blocked`):
 
-- **bambufy-compat** (owner, 2026-12-01). Its own T0-T3
+- **bambufy-compat** (maintainer, 2026-12-01). Its own T0-T3
   (`plugins/bambufy-compat/plugin.cfg`, `_NOPOOP_T`) let the prime tower
   take a change's purge after `_NOPOOP`. While it is enabled, in
   `printer.ad5x_plugins.enabled` or in `plugins.cfg` for the next start:
@@ -237,12 +251,16 @@ Start blocks:
 - **Colour change (first colour):** flush. It runs only when the first
   colour changes (whatever its `when`): `_PRINT_START_TOOL CHANNEL=<the
   tool map's slot>`, as v1.2's start, so a `_PRINT_START_TOOL` of the
-  user's in `local.cfg` still applies. A set flush needs `IFS_SWAP`'s
-  `FLUSH=`, which `_PRINT_START_TOOL` doesn't take: then `IFS_SWAP
-  CHANNEL= FLUSH=` is called and a local.cfg version isn't used (the
-  block's help says so). The safety rules treat the block as it is
-  placed (hot nozzle before it, either path), and the IFS lane checks the
-  same slot (`printer.ifs.tool_map`) the load uses.
+  user's in `local.cfg` still applies. A set flush is its `FLUSH=<mm>`
+  (plugin API 1.13), which Kiln's `_PRINT_START_TOOL` passes on to
+  `IFS_SWAP`; a local.cfg version gets it too and may ignore it (the
+  block's help says so). The plugin never calls `IFS_SWAP` directly here
+  (up to v0.2.0 a set flush did, which skipped a local.cfg version). No
+  older path is kept: the generated start only runs from 1.13 (below it
+  every use switch is written off) and calls the other 1.13 helpers
+  anyway. The safety rules treat the block as it is placed (hot nozzle
+  before it), and the IFS lane checks the same slot
+  (`printer.ifs.tool_map`) the load uses.
 - **Z check (bed centre).**
 - **Bed mesh:** auto / adaptive / full.
 - **Prime line.**
@@ -320,6 +338,16 @@ backups include them:
   before the store, and every saved sequence is checked again first.
 - `.theme/navi.json`: Mainsail's custom navigation (our entry only).
 
+**Modes** (`store.write_atomic`, `store.make_readable`). Kiln's rule for
+the config folder is that klipper and www-data can read its files (umask
+022, Kiln issue #31). The atomic write goes through a `mkstemp` file,
+which is 0600, so its mode is set before the rename: 0644 for a new
+file; an existing file keeps its other bits plus 0644. A folder the
+plugin creates (`kiln-sequences/`, `.theme/`) is 0755. Up to v0.2.0 the
+files came out 0600; at Moonraker's start (`ensure_cfg`) the plugin's
+own files and folder get the read bits added (a chmod that fails is left
+alone). Nothing in them is secret.
+
 ## API
 
 These use Moonraker's normal auth (see Login). The page assets don't need
@@ -328,7 +356,7 @@ a login, since they are static.
 | Method | Path | Body / query | Answer |
 |---|---|---|---|
 | GET | `/server/kiln_sequences/ui`, `/app.js`, `/rules.js`, `/style.css` | | the page |
-| GET | `/server/kiln_sequences/state` | | catalog; Kiln's defaults; `current` (per kind: sequence, layout, note); `defaults` and `default_source` (what the editor opens); `saved` (your defaults); `use`; `read_only`, `read_only_reason`, `api_version`, `edit_api`; `tool_clash` (bambufy-compat when enabled), `tools_blocked` (why T0-T3 are left out, or ""); `learned` (prints, keys, learned, min_samples); `busy`; generation vs the one Klipper loaded; printing; IFS lane; limits; pause/cancel texts |
+| GET | `/server/kiln_sequences/state` | | catalog; Kiln's defaults; `current` (per kind: sequence, layout, note); `defaults` and `default_source` (what the editor opens); `saved` (your defaults); `use`; `read_only`, `read_only_reason`, `api_version`, `api_source` (klippy, kiln-host, klipper, os-release or ""), `edit_api`; `tool_clash` (bambufy-compat when enabled), `tools_blocked` (why T0-T3 are left out, or ""); `learned` (prints, keys, learned, min_samples); `busy`; generation vs the one Klipper loaded; printing; IFS lane; limits; pause/cancel texts |
 | GET | `/server/kiln_sequences/files` | | gcodes with `sequence`: none/current/stale/missing |
 | GET | `/server/kiln_sequences/file` | `filename` | parsed file, lane, `slots` (the start's IFS materials), status, sequences and `source`, `runs`, first-colour change now, whole-print estimate |
 | POST | `/server/kiln_sequences/check` | `kind, sequence, filename?, change?` | `ok`, issues, normalized sequence, estimate, cancel texts, whole print |
@@ -607,7 +635,7 @@ shown as "file gone".
 A saved change runs only after Klipper restarts (Apply, only when idle).
 The page compares the store's generation with `printer['gcode_macro
 _KILN_SEQ_FILES'].generation` and shows "Restart to apply". A no-restart
-variant was considered and is not planned (owner, 2026-12-01).
+variant was considered and is not planned (maintainer, 2026-12-01).
 
 ## klippy and kiln-host
 
@@ -619,7 +647,7 @@ Checked:
 
 - **Real klippy:** `tests/emu_klippy_batch.sh` runs it in batch mode with
   the Kiln config (the Rust port's stage-10 oracle tree, which has the
-  first v1.2 start). Seven SD prints pass:
+  first v1.2 start). Eight SD prints pass:
   - the default;
   - a file's own sequence (in ok);
   - the first colour changing (through Kiln's `_PRINT_START_TOOL`);
@@ -628,7 +656,10 @@ Checked:
   - live values confirmed (standby 150 in PRINT_START, the list set):
     no fallback line;
   - a live list that doesn't match the variables: the saved values, with
-    the line.
+    the line;
+  - a file whose start sets the first colour's flush (120): Kiln 1.13's
+    `_PRINT_START_TOOL` (added to the case's local.cfg when the tree's
+    has no `FLUSH=`) hands `FLUSH=120` to the `IFS_SWAP` stand-in.
 
   The marks run in every case. A test-only PRINT_END shows 18 entries
   after the start on the already-loaded path and 20 when the first colour
@@ -675,12 +706,11 @@ of `\x23` escapes in a variable.
 
 ## Kiln side needed
 
-The plugin keeps calling these internal macros. They become public in
-plugin API 1.13 (owner, 2026-12-01). The parameters below are as the
-generated macros use them. The Kiln-side change itself belongs to Kiln
-OS, not this plugin. They start with `_`, while `docs/plugin-api.md` says
-new public names don't, so they would join the list of older public
-`_` names.
+The plugin calls these macros. **Now available:** they are public from
+plugin API 1.13 (Kiln OS v1.2.0-rc1, Kiln's `docs/plugin-api.md`, "Print
+start helpers"), on Python klippy and kiln-host, with their `_` names
+kept as an exception to the naming rule. The parameters below are as the
+generated macros use them.
 
 | Macro | Parameters as used | Where the plugin calls it |
 |---|---|---|
@@ -690,7 +720,7 @@ new public names don't, so they would join the list of older public
 | `_SET_GCODE_OFFSET` | `Z=0` (the base SET_GCODE_OFFSET Kiln renames; no zoffset save) | prologue |
 | `_CHECK_Z_APPLY` | none; plus its variable `drift`, set with `SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY VARIABLE=drift VALUE=0` | prologue (drift), Z check |
 | `_APPLY_Z_OFFSET` | none (`DRIFT=` not used) | after a mesh |
-| `_PRINT_START_TOOL` | `CHANNEL=<slot>`; the first colour's load, replaceable in local.cfg. Taking `FLUSH=` through to `IFS_SWAP` would let a set flush keep a local.cfg version too (proposed Kiln change) | the first-colour block (flush auto) |
+| `_PRINT_START_TOOL` | `CHANNEL=<slot>`, and `FLUSH=<mm>` for a set flush; the first colour's load, replaceable in local.cfg. **Now available:** API 1.13 (Kiln OS v1.2.0-rc1) passes `FLUSH=` on to `IFS_SWAP`, so a set flush keeps a local.cfg version too (used from v0.2.1) | the first-colour block |
 | `printer["gcode_macro PRINT_START"]` variables | read: `mesh_every_print`, `adaptive_mesh` (start prologue); `standby_temp`, `brush_temp`, `retract`, `z_speed`, `z_lift`, `box_z`, `soak_per_degree`, `soak_max`, `soak_mode`, `soak_points` (reading the current sequence; at run time while live and confirmed) | prologue, `current.py`, `service.live_check` |
 
 Already public, used as documented: `_PRINT_STATUS [MSG=]`,
@@ -731,9 +761,9 @@ ARM=1`, `WEIGHT_TARE`, `printer.ifs` (`tool_map`, `channel`,
   needs template changes inside ifs.cfg's swap.
 - Mark and learn the colour changes during the print (the log's 64
   entries would need a separate counter per key).
-- Release path: GitHub repo `djvalic/kiln-sequences`, catalog entry,
-  builder test (`tools/test_plugin_repos.sh`). Not done, local only for
-  now.
+- Release path: the GitHub repo `djvalic/kiln-sequences` is public
+  (v0.2.0) and Kiln v1.2 has the catalog entry; the builder test
+  (`tools/test_plugin_repos.sh`) doesn't run this plugin yet.
 - `plugin.json` `"hosts": ["klippy", "kiln-host"]` (1.13, ignored by
   older systems) once kiln-host's G-code run is checked.
 

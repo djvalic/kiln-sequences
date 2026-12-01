@@ -21,13 +21,13 @@ STATUS_OBJECTS = {
     "gcode_macro PRINT_START": None, "gcode_macro _KILN_SEQ_FILES":
     ["generation", "use_start", "use_swap", "use_end", "files", "ok"],
     "ad5x_nozzle": ["size"],
-    "ad5x_plugins": ["ifs_owner", "api_version", "enabled"],
+    "ad5x_plugins": ["ifs_owner", "api_version", "enabled", "host"],
 }
 
 # A plugin with its own T0-T3 on Kiln's IFS (bambufy-compat: _NOPOOP lets
 # the prime tower take the next change's purge, plugin.cfg's _NOPOOP_T).
 # While it is enabled the colour change switch is refused and T0-T3 are
-# never generated (owner, 2026-12-01).
+# never generated (maintainer, 2026-12-01).
 TOOL_PLUGINS = ("bambufy-compat",)
 CLASH_TEXT = (
     "%s is enabled: its own T0-T3 run every colour change (with _NOPOOP the "
@@ -46,10 +46,26 @@ UNSURE_TEXT = ("Kiln Sequences couldn't confirm that no other plugin drives "
 EDIT_API = (1, 13)
 OS_RELEASE = "/usr/lib/os-release"
 READ_ONLY_TEXT = (
-    "This Kiln OS has plugin API %s. Editing needs plugin API 1.13 (Kiln "
-    "OS v1.2), where the print start helpers the plugin calls are public. "
-    "The page shows the printer's sequences read-only; nothing is saved "
-    "or replaced.")
+    "%s Editing needs plugin API 1.13 (Kiln OS v1.2), where the print start "
+    "helpers the plugin calls are public. The page shows the printer's "
+    "sequences read-only; nothing is saved or replaced.")
+# Who said which version (the first sentence of READ_ONLY_TEXT). Klipper's
+# word (printer.ad5x_plugins) wins over os-release's; from 1.13 Klipper
+# also says which host runs (printer.ad5x_plugins.host, docs/kiln-host.md).
+HOST_NAMES = {"klippy": "Python klippy",
+              "kiln-host": "kiln-host (Kiln's Rust Klipper host)"}
+API_FROM_HOST = "Klipper runs on %s, which reports plugin API %s."
+API_FROM_KLIPPER = "This Kiln OS has plugin API %s (as Klipper reports it)."
+API_FROM_OS = ("This Kiln OS has plugin API %s (/usr/lib/os-release; "
+               "Klipper hasn't reported its own yet).")
+API_UNKNOWN = ("This Kiln OS's plugin API is unknown: Klipper hasn't "
+               "reported it and /usr/lib/os-release doesn't say.")
+# kiln-host up to Kiln OS v1.2.0-rc2 reports 1.12 while the system (Python
+# klippy, os-release) has 1.13; fixed in rc3.
+HOST_BEHIND = (" This Kiln OS itself has %s (/usr/lib/os-release, what "
+               "Python klippy reports): kiln-host before Kiln OS v1.2.0-rc3 "
+               "reports a lower version by mistake. To edit, switch back to "
+               "Python klippy (Kiln's docs/kiln-host.md) or update Kiln OS.")
 
 
 def parse_api(v):
@@ -234,6 +250,31 @@ class Service:
         v = parse_api((status.get("ad5x_plugins") or {}).get("api_version"))
         return v or self.os_api
 
+    def api_source(self, status):
+        """Who reported api(): "klippy" / "kiln-host" (Klipper, with its
+        host, 1.13 on), "klipper" (Klipper, no host field: before 1.13),
+        "os-release", or "" when unknown."""
+        ap = status.get("ad5x_plugins") or {}
+        if parse_api(ap.get("api_version")):
+            host = ap.get("host")
+            return host if host in HOST_NAMES else "klipper"
+        return "os-release" if self.os_api else ""
+
+    def api_text(self, status):
+        """One or two sentences: which version, and who reported it."""
+        a, src = self.api(status), self.api_source(status)
+        if not a:
+            return API_UNKNOWN
+        v = "%d.%d" % a
+        if src in HOST_NAMES:
+            t = API_FROM_HOST % (HOST_NAMES[src], v)
+            if src == "kiln-host" and self.os_api and self.os_api > a:
+                t += HOST_BEHIND % ("%d.%d" % self.os_api)
+            return t
+        if src == "klipper":
+            return API_FROM_KLIPPER % v
+        return API_FROM_OS % v
+
     def read_only(self, status):
         a = self.api(status)
         return a is None or a < EDIT_API
@@ -241,8 +282,7 @@ class Service:
     def read_only_reason(self, status):
         if not self.read_only(status):
             return ""
-        a = self.api(status)
-        return READ_ONLY_TEXT % ("%d.%d" % a if a else "unknown")
+        return READ_ONLY_TEXT % self.api_text(status)
 
     def _use_for_cfg(self, status):
         """The use switches written into sequences.cfg: the store's, all
@@ -384,6 +424,7 @@ class Service:
             "read_only": self.read_only(status),
             "read_only_reason": self.read_only_reason(status),
             "api_version": "%d.%d" % api if api else None,
+            "api_source": self.api_source(status),
             "edit_api": "%d.%d" % EDIT_API,
             "learned": self.learned.summary(),
             "busy": is_busy(status),
@@ -615,7 +656,13 @@ class Service:
         """At start: write sequences.cfg when it is missing (Klipper then
         has KILN_SEQ_PRINT_START after its next restart). T0-T3 only when
         Klipper confirmed nothing else drives them (tools_blocked): at
-        Moonraker's start it hasn't, so they are left out."""
+        Moonraker's start it hasn't, so they are left out. The plugin's
+        files that an older version wrote 0600 get 0644 first
+        (store.make_readable)."""
+        # Files an older version wrote 0600 (mkstemp) become readable
+        store.make_readable(self.cfg_path, dir_too=True)
+        store.make_readable(self.store_path)
+        store.make_readable(self.learned_path)
         if not os.path.exists(self.cfg_path):
             store.write_atomic(self.cfg_path, self._generate(status))
             return True

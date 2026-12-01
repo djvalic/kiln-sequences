@@ -133,6 +133,9 @@
     S.local[kind] = window.KilnRules.check(S.work[kind], catalog(), fileInfo(),
       S.state.limits, settingsDefaults(), S.fdata ? S.fdata.slots : null);
   }
+  // Who reported the plugin API (service.api_source)
+  var API_FROM = {'klippy': 'Python klippy', 'kiln-host': 'kiln-host',
+    'klipper': 'Klipper', 'os-release': 'os-release'};
   function readOnly() { return !!(S.state && S.state.read_only); }
   function checkAll() { ['start', 'swap', 'end'].forEach(scheduleCheck); }
   function scheduleCheck(kind) {
@@ -833,8 +836,9 @@
     panel.appendChild(el('p', {class: 'muted', text: 'Saved in the config folder: ' +
       'kiln-sequences/sequences.json (and learned.json); Klipper reads ' +
       'kiln-sequences/sequences.cfg (plugin API ' + (st.api_version || 'unknown') +
+      (API_FROM[st.api_source] ? ' from ' + API_FROM[st.api_source] : '') +
       ', editing needs ' + st.edit_api + '; ' +
-      '(generation ' + st.generation + ', Klipper has ' +
+      'generation ' + st.generation + ', Klipper has ' +
       (st.loaded_generation === null || st.loaded_generation === undefined ? 'none' :
         st.loaded_generation) + ').'}));
     (st.notes || []).forEach(function (n) {

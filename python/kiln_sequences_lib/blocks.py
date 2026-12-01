@@ -165,8 +165,10 @@ CATALOG = {
         "params": {
             "flush": {"type": "int_or_auto", "default": "auto", "min": 0,
                       "max": 800, "label": "Flush (mm, auto: tuned or 90)",
-                      "help": "A set flush loads with IFS_SWAP itself: a "
-                              "_PRINT_START_TOOL of yours in local.cfg isn't used then"},
+                      "help": "A set flush is passed to _PRINT_START_TOOL as "
+                              "FLUSH= (plugin API 1.13), which hands it to "
+                              "IFS_SWAP; a version of yours in local.cfg gets it "
+                              "too and may ignore it"},
         },
     },
     "zcheck": {

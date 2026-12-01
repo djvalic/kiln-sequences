@@ -28,6 +28,10 @@
 #   seq07-live-stale  the same, but the list doesn't match the variables
 #                   (the fixture's local.cfg has soak_per_degree 0, the
 #                   list 3): the saved values run, with the line
+#   seq08-flush     a file whose start sets the first colour's flush (120):
+#                   _PRINT_START_TOOL CHANNEL=3 FLUSH=120, through Kiln
+#                   1.13's _PRINT_START_TOOL (added in the case's local.cfg
+#                   when the tree's has no FLUSH=) to the IFS_SWAP stand-in
 # Every case also runs the block marks (_KILN_SEQ_MARK, SET_GCODE_VARIABLE
 # with a list) during the print, and the first colour is loaded through
 # Kiln's _PRINT_START_TOOL; PRINT_END (test only) shows how many the
@@ -49,6 +53,7 @@ cp "$K/ps/sd/ps_print.gcode" "$W/seq/sd/ps_print.gcode"
 cp "$K/ps/sd/ps_print.gcode" "$W/seq/sd/own seq #1.gcode"
 SIZE=$(stat -c %s "$W/seq/sd/own seq #1.gcode")
 cp "$K/ps/sd/ps_print.gcode" "$W/seq/sd/resliced.gcode"
+cp "$K/ps/sd/ps_print.gcode" "$W/seq/sd/zflush.gcode"
 
 # The generated config: soak 0 (no wall-clock wait in batch mode)
 python3 - "$PLUGIN" "$W/seq/gen.cfg" "$SIZE" <<'EOF'
@@ -70,6 +75,10 @@ store.set_file(d, "own seq #1.gcode", {"size": int(sys.argv[3]),
                                        "fingerprint": "t"}, "start", own)
 store.set_file(d, "resliced.gcode", {"size": 1, "fingerprint": "t"},
                "start", own)
+flush = no_soak(blocks.kiln_default("start"))
+[b for b in flush["blocks"] if b["type"] == "swap"][0]["params"]["flush"] = 120
+store.set_file(d, "zflush.gcode", {"size": int(sys.argv[3]),
+                                   "fingerprint": "t"}, "start", flush)
 open(sys.argv[2], "w").write(generate.generate(d))
 EOF
 # Test only: PRINT_END first shows how many block marks the start left
@@ -101,6 +110,26 @@ rename_existing: _SEQ_IFS_SWAP
 gcode:
   RESPOND MSG="first colour: slot {params.CHANNEL|int} (test)"
   IFS_SET_CHANNEL CHANNEL={params.CHANNEL|int}'
+# Kiln 1.13's _PRINT_START_TOOL (v1.2.0-rc1, klipper/macros/print_start.cfg)
+# for a tree whose own doesn't take FLUSH= yet
+TOOL_113=$(cat <<'EOT'
+[gcode_macro _PRINT_START_TOOL]
+gcode:
+  {% set flush = params.FLUSH|default('')|string %}
+  {% if flush and not flush.replace('.', '', 1).isdigit() %}
+    { action_raise_error("_PRINT_START_TOOL: FLUSH=" ~ flush ~ " is not a length in mm") }
+  {% endif %}
+  IFS_SWAP CHANNEL={params.CHANNEL|int}{(' FLUSH=' ~ flush) if flush else ''}
+EOT
+)
+grep -q 'FLUSH' <(sed -n '/^\[gcode_macro _PRINT_START_TOOL\]/,/^\[/p' \
+    "$TREE/klipper/macros/print_start.cfg") && TOOL_113=
+FLUSH_STANDIN="[gcode_macro IFS_SWAP]
+rename_existing: _SEQ_IFS_SWAP
+gcode:
+  RESPOND MSG=\"first colour: slot {params.CHANNEL|int} flush {params.FLUSH|default('none')} (test)\"
+  IFS_SET_CHANNEL CHANNEL={params.CHANNEL|int}
+$TOOL_113"
 case_ seq01-default ps_print.gcode 1
 case_ seq02-file "own seq #1.gcode" 1
 case_ seq03-change ps_print.gcode 1 "$SWAP_STANDIN" "IFS_MAP_TOOL TOOL=0 SLOT=3"
@@ -110,6 +139,7 @@ case_ seq06-live ps_print.gcode 1 "" 'SET_GCODE_VARIABLE MACRO=PRINT_START VARIA
 SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=live VALUE=[150,180,3,15,5,5,0,600,0,1]'
 case_ seq07-live-stale ps_print.gcode 1 "" 'SET_GCODE_VARIABLE MACRO=PRINT_START VARIABLE=standby_temp VALUE=150
 SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=live VALUE=[150,180,3,15,5,5,3,600,0,1]'
+case_ seq08-flush zflush.gcode 1 "$FLUSH_STANDIN" "IFS_MAP_TOOL TOOL=0 SLOT=3" "[3]"
 
 cd "$TREE"
 KILN_EDGE_SD=$W/seq/sd tools/edge-oracle.sh -O "$W/seq/overlay.cfg" -o "$W/out" \
@@ -123,7 +153,7 @@ want() {      # CASE TEXT [absent]
         [ "${3:-}" = absent ] && echo "ok   $1: no '$2'" || { echo "FAIL $1: no '$2'"; fail=1; }
     fi
 }
-for c in seq01-default seq02-file seq03-change seq04-resliced seq05-unconfirmed seq06-live seq07-live-stale; do
+for c in seq01-default seq02-file seq03-change seq04-resliced seq05-unconfirmed seq06-live seq07-live-stale seq08-flush; do
     e=$(sed -n 's/^klippy_exit: \([0-9]*\).*/\1/p' "$W/out/$c/manifest.txt")
     [ "$e" = 0 ] && echo "ok   $c: klippy exit 0" || { echo "FAIL $c: klippy exit $e"; fail=1; }
 done
@@ -145,6 +175,9 @@ want seq06-live "echo: Kiln Sequences: the saved start values are used" absent
 want seq06-live "marks 18 (test)"
 want seq07-live-stale "echo: Kiln Sequences: the saved start values are used"
 want seq07-live-stale "marks 18 (test)"
+want seq08-flush "Kiln Sequences: start for zflush.gcode"
+want seq08-flush "first colour: slot 3 flush 120 (test)"
+want seq08-flush "marks 20 (test)"
 # kiln-host (the Rust klippy): its config loader on the same macros, when
 # the tree has a built kiln-config-check (no G-code run on kiln-host here)
 RS=$TREE/rust/target/release/kiln-config-check
