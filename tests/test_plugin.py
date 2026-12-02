@@ -90,6 +90,54 @@ class Files(unittest.TestCase):
                     self.assertNotIn("https://", s, fn)
 
 
+class RootScript(unittest.TestCase):
+    """root/navi_remove.py: only our entry goes, the file keeps the rest."""
+    def run_on(self, entries):
+        import importlib.util
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, ".theme", "navi.json")
+            os.makedirs(os.path.dirname(path))
+            if entries is not None:
+                with open(path, "w") as f:
+                    f.write(entries if isinstance(entries, str) else json.dumps(entries))
+            spec = importlib.util.spec_from_file_location(
+                "navi_remove", os.path.join(kseq.PLUGIN, "root", "navi_remove.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.PATH = path
+            res = mod.main()
+            left = None
+            if os.path.exists(path):
+                with open(path) as f:
+                    left = f.read()
+            return res, left
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_only_ours(self):
+        other = {"title": "Mine", "href": "/x"}
+        res, left = self.run_on([other, {"title": "Sequences", "href": "/server/kiln_sequences/ui"}])
+        self.assertEqual(res, "removed")
+        self.assertEqual(json.loads(left), [other])
+
+    def test_only_entry_removes_file(self):
+        res, left = self.run_on([{"title": "Sequences", "href": "/server/kiln_sequences/ui/"}])
+        self.assertTrue(res.startswith("removed"))
+        self.assertIsNone(left)
+
+    def test_broken_file_left_alone(self):
+        res, left = self.run_on("{not json")
+        self.assertTrue(res.startswith("left alone"))
+        self.assertEqual(left, "{not json")
+
+    def test_uninstall_runs_root_copy(self):
+        with open(os.path.join(kseq.PLUGIN, "root", "uninstall.sh")) as f:
+            text = f.read()
+        self.assertIn("./navi_remove.py", text)
+        self.assertNotIn("PLUGIN_DIR", text.split("\n", 6)[-1])
+
+
 @unittest.skipUnless(os.environ.get("KILN_TOOLS"), "KILN_TOOLS not set")
 class KilnPluginManager(unittest.TestCase):
     def test_enable(self):
@@ -120,8 +168,14 @@ class KilnPluginManager(unittest.TestCase):
                                 os.path.join(rig.shipped, other),
                                 ignore=shutil.ignore_patterns("__pycache__"))
             rig.start()
+            # 0.2.2: one root script (root/uninstall.sh, the Mainsail
+            # entry), so Kiln asks for ROOT=1 first
             res = rig.gc("ENABLE_PLUGIN", NAME=NAME, RESTART="0")
+            self.assertIn("runs code as root", res)
+            self.assertNotIn(NAME, rig.enabled())
+            res = rig.gc("ENABLE_PLUGIN", NAME=NAME, ROOT="1", RESTART="0")
             self.assertEqual(res, "ok")
+            self.assertTrue(rig.root_answer("ok"))
             self.assertIn(NAME, rig.enabled())
             rig.start()
             self.assertIn(NAME, rig.mod.active)

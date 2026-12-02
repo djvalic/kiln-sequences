@@ -43,9 +43,11 @@ writes anything:
 ## Use it
 
 1. Install and switch it on. From the console:
-   `INSTALL_PLUGIN NAME=sequences ENABLE=1` once it is in the catalog. By
-   hand: clone it as `/data/ad5x/plugins/sequences`, then
-   `ENABLE_PLUGIN NAME=sequences`.
+   `INSTALL_PLUGIN NAME=sequences ENABLE=1 ROOT=1` once it is in the
+   catalog. By hand: clone it as `/data/ad5x/plugins/sequences`, then
+   `ENABLE_PLUGIN NAME=sequences ROOT=1`. It asks for root once: its only
+   root script takes "Sequences" out of Mainsail's menu when you switch
+   the plugin off (`root/uninstall.sh`).
 2. Open the page:
    - **Mainsail:** "Sequences" in the menu.
    - **Fluidd:** press the `KILN_SEQUENCES` macro. The console shows the

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2
+
+- Switching the plugin off now takes "Sequences" out of Mainsail's menu.
+  Kiln OS stops Moonraker without running the component's own clean-up
+  when a plugin is switched off, so the entry stayed. The plugin now has
+  one root script, `root/uninstall.sh`, which only removes that entry
+  (`root/navi_remove.py`: just our entry, other entries kept, the file
+  keeps its owner). Because of it, Kiln OS asks once to run it as root:
+  switch the plugin on with `ENABLE_PLUGIN NAME=sequences ROOT=1`, or Turn
+  On in Settings > Plugins. **After updating from 0.2.1**, Kiln OS shows a
+  warning at each start until you switch it off and on again that way;
+  Sequences keeps working meanwhile.
+
 ## 0.2.1 (Unreleased)
 
 - First colour with a set flush: the generated start calls

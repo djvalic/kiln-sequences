@@ -1,7 +1,7 @@
 {
   "name": "sequences",
   "description": "Kiln Sequences: see and edit the print start, colour change and print end as blocks, per file or as the default; Kiln's own run until you switch yours on (page in Mainsail's menu; KILN_SEQUENCES for the link). Editing needs plugin API 1.13",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "djvalic",
   "url": "https://github.com/djvalic/kiln-sequences",
   "requires_os": "1.12",
