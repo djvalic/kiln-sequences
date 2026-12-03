@@ -32,6 +32,11 @@
 #                   _PRINT_START_TOOL CHANNEL=3 FLUSH=120, through Kiln
 #                   1.13's _PRINT_START_TOOL (added in the case's local.cfg
 #                   when the tree's has no FLUSH=) to the IFS_SWAP stand-in
+#   seq09-zauto     Kiln's Z mode saved as auto (KILN_Z_MODE MODE=auto, a
+#                   tree with plugin API 1.14): the default's Bed mesh
+#                   block probes the centre through _CHECK_Z_APPLY
+#                   MODE=auto ("Z before print: auto" line; skipped on a
+#                   tree without KILN_Z_MODE)
 # Every case also runs the block marks (_KILN_SEQ_MARK, SET_GCODE_VARIABLE
 # with a list) during the print, and the first colour is loaded through
 # Kiln's _PRINT_START_TOOL; PRINT_END (test only) shows how many the
@@ -140,6 +145,11 @@ SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=live VALUE=[150,180,3,15,5,5,0
 case_ seq07-live-stale ps_print.gcode 1 "" 'SET_GCODE_VARIABLE MACRO=PRINT_START VARIABLE=standby_temp VALUE=150
 SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=live VALUE=[150,180,3,15,5,5,3,600,0,1]'
 case_ seq08-flush zflush.gcode 1 "$FLUSH_STANDIN" "IFS_MAP_TOOL TOOL=0 SLOT=3" "[3]"
+ZMODE=
+if grep -q '^\[gcode_macro KILN_Z_MODE\]' "$TREE/klipper/ad5x.cfg"; then
+    ZMODE=seq09-zauto
+    case_ seq09-zauto ps_print.gcode 1 "" "KILN_Z_MODE MODE=auto"
+fi
 
 cd "$TREE"
 KILN_EDGE_SD=$W/seq/sd tools/edge-oracle.sh -O "$W/seq/overlay.cfg" -o "$W/out" \
@@ -153,7 +163,7 @@ want() {      # CASE TEXT [absent]
         [ "${3:-}" = absent ] && echo "ok   $1: no '$2'" || { echo "FAIL $1: no '$2'"; fail=1; }
     fi
 }
-for c in seq01-default seq02-file seq03-change seq04-resliced seq05-unconfirmed seq06-live seq07-live-stale seq08-flush; do
+for c in seq01-default seq02-file seq03-change seq04-resliced seq05-unconfirmed seq06-live seq07-live-stale seq08-flush $ZMODE; do
     e=$(sed -n 's/^klippy_exit: \([0-9]*\).*/\1/p' "$W/out/$c/manifest.txt")
     [ "$e" = 0 ] && echo "ok   $c: klippy exit 0" || { echo "FAIL $c: klippy exit $e"; fail=1; }
 done
@@ -178,6 +188,14 @@ want seq07-live-stale "marks 18 (test)"
 want seq08-flush "Kiln Sequences: start for zflush.gcode"
 want seq08-flush "first colour: slot 3 flush 120 (test)"
 want seq08-flush "marks 20 (test)"
+if [ -n "$ZMODE" ]; then
+    want seq01-default "echo: Z before print: mesh of the print area"
+    want seq09-zauto "Kiln Sequences: default start"
+    want seq09-zauto "echo: Z before print: auto, centre"
+    want seq09-zauto "echo: Z before print: mesh of the print area" absent
+else
+    echo "skip seq09-zauto (no KILN_Z_MODE in this tree)"
+fi
 # kiln-host (the Rust klippy): its config loader on the same macros, when
 # the tree has a built kiln-config-check (no G-code run on kiln-host here)
 RS=$TREE/rust/target/release/kiln-config-check

@@ -15,6 +15,11 @@ per sequence.
   bed mesh, prime line, wait, and custom G-code (advanced switch). Kiln's
   own v1.2 start is the default, block for block, and "Reset to Kiln's
   default" is always there.
+- **Z before the print** follows Kiln's saved Z mode (`KILN_Z_MODE
+  MODE=mesh|auto|stock`, Kiln OS v1.2.0-rc5 on) as Kiln's own start does:
+  a Bed mesh block set to auto and a Z check block do what the mode says,
+  a Bed mesh block with its own area (print area, whole bed) always
+  meshes. The start tab shows the mode in use.
 - **Colour change:** the flush, purge rounds and purge/prime of every T0-T3.
 - **End:** park, heaters off, fan off, motors off, wait, custom.
 - **IFS lane:** what's in the nozzle, which slot each of the file's tools
@@ -116,7 +121,9 @@ Kiln OS with plugin API 1.13 (Kiln OS v1.2) for editing: the generated
 start calls Kiln's print start helpers, which 1.13 makes public. On 1.12
 it loads and shows the printer's sequences read-only, with a message. The
 printer side is only `gcode_macro` sections, so it runs the same on Python
-klippy and on kiln-host. kiln-host in Kiln OS v1.2.0-rc1 and rc2 reports
+klippy and on kiln-host. Kiln's saved Z mode (plugin API 1.14) is
+followed where Kiln has it; on an older Kiln the start does about Z what
+it did before (`mesh_every_print`). kiln-host in Kiln OS v1.2.0-rc1 and rc2 reports
 plugin API 1.12 by mistake (fixed in rc3): there the page is read-only and
 says which host reported which version.
 

@@ -4,9 +4,12 @@ klippy/extras/gcode_macro.py make them), a stand-in printer status, and
 the normalizer that turns a rendered start macro into comparable steps.
 
 tests/fixtures/print_start_v12.cfg is Kiln v1.2's macros/print_start.cfg
-(branch print-start-v12, commit beccd720: with the probe-soak fix), the
-start the default sequence must reproduce; print_start_v12_51370e1b.cfg is
-the first v1.2 (before that fix).
+as in v1.2.0-rc5 (commit c3132557: the saved Z mode, KILN_Z_MODE, plugin
+API 1.14), the start the default sequence must reproduce;
+print_start_v12_beccd720.cfg is the one before it (API 1.13: the
+probe-soak fix, no Z mode), which the default must still match on a Kiln
+without KILN_Z_MODE; print_start_v12_51370e1b.cfg is the first v1.2
+(before the probe-soak fix).
 """
 import configparser
 import copy
@@ -80,9 +83,11 @@ def render(cp, section, printer, params=None, variables=None):
 
 
 def printer_state(change=True, slicer_purges=False, hot=False, tool_map=None,
-                  channel=1, objects=True, extra=None):
+                  channel=1, objects=True, extra=None, z_mode=""):
     """printer.* as the macros read it (dicts: Jinja's attribute access
-    falls back to items, as Klipper's status wrapper allows both)."""
+    falls back to items, as Klipper's status wrapper allows both).
+    z_mode: the saved kiln_z_mode ("" none saved) on a Kiln with
+    KILN_Z_MODE (plugin API 1.14); None: a Kiln without it."""
     p = {
         "heater_bed": {"target": 0.0, "temperature": 24.0},
         "extruder": {"target": 0.0, "temperature": 200.0 if hot else 26.0,
@@ -106,6 +111,11 @@ def printer_state(change=True, slicer_purges=False, hot=False, tool_map=None,
         "virtual_sdcard": {"file_size": 0},
         "gcode_macro _KILN_SEQ_FILES": {"files": {}, "ok": [], "live": []},
     }
+    if z_mode is not None:
+        p["gcode_macro KILN_Z_MODE"] = {
+            "mode": z_mode or "mesh", "source": "saved" if z_mode else "default"}
+        if z_mode:
+            p["save_variables"]["variables"]["kiln_z_mode"] = z_mode
     if extra:
         for k, v in extra.items():
             p[k] = v

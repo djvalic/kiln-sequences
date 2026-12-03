@@ -22,7 +22,51 @@ STATUS_OBJECTS = {
     ["generation", "use_start", "use_swap", "use_end", "files", "ok"],
     "ad5x_nozzle": ["size"],
     "ad5x_plugins": ["ifs_owner", "api_version", "enabled", "host"],
+    "gcode_macro KILN_Z_MODE": ["mode", "source"],
+    "gcode_macro _CHECK_Z_APPLY": ["apply_drift", "auto_max"],
 }
+
+Z_MODES = ("mesh", "auto", "stock")
+
+
+def z_mode(status):
+    """What the generated start does about Z before each print now, by the
+    rule its prologue renders (generate.START_PROLOGUE, as Kiln's
+    PRINT_START in plugin API 1.14): the kiln_z_mode saved with
+    KILN_Z_MODE when this Kiln has KILN_Z_MODE, else mesh_every_print.
+    probe: what a centre probe does with the drift (_CHECK_Z_APPLY MODE=
+    auto or stock; "drift" / "stock" from apply_drift without a mode)."""
+    psv = status.get("gcode_macro PRINT_START") or {}
+    czs = status.get("gcode_macro _CHECK_Z_APPLY") or {}
+    kiln = "gcode_macro KILN_Z_MODE" in status
+    sv = ((status.get("save_variables") or {}).get("variables") or {})
+    saved = str(sv.get("kiln_z_mode", "")).strip().lower() if kiln else ""
+    known = saved in Z_MODES
+
+    def num(v, default, cast):
+        try:
+            return cast(v)
+        except (TypeError, ValueError):
+            return default
+    old_mesh = num(psv.get("mesh_every_print", 1), 1, int)
+    drift = num(czs.get("apply_drift", 0), 0, int)
+    auto_max = num(czs.get("auto_max", 0.3), 0.3, float)
+    mode = saved if known else ("mesh" if old_mesh else "stock")
+    if known:
+        probe = "auto" if mode == "auto" else "stock"
+        text = "Kiln's Z mode: %s (saved with KILN_Z_MODE)" % mode
+    else:
+        probe = "drift" if drift else "stock"
+        text = ("Kiln's Z mode: %s (no mode saved: mesh_every_print %d%s)"
+                % (mode, old_mesh, ", apply_drift 1" if drift else "")
+                if kiln else
+                "This Kiln has no KILN_Z_MODE (before plugin API 1.14): "
+                "mesh_every_print %d%s decides (%s)" % (
+                    old_mesh, ", apply_drift 1" if drift else "", mode))
+    return {"mode": mode, "saved": known, "kiln": kiln, "probe": probe,
+            "auto_max": auto_max,
+            "adaptive": num(psv.get("adaptive_mesh", 1), 1, int),
+            "text": text}
 
 # A plugin with its own T0-T3 on Kiln's IFS (bambufy-compat: _NOPOOP lets
 # the prime tower take the next change's purge, plugin.cfg's _NOPOOP_T).
@@ -177,7 +221,7 @@ def context(file_info, status, change=None):
         "change": bool(change),
         "slicer_purges": slicer_purges,
         "level": fi.get("level") if fi.get("level") is not None else
-        int(psv.get("mesh_every_print", 1)),
+        (1 if z_mode(status)["mode"] == "mesh" else 0),
         "adaptive": fi.get("adaptive") if fi.get("adaptive") is not None
         else int(psv.get("adaptive_mesh", 1)),
         "calibration": (status.get("ad5x_soak") or {}).get("calibration"),
@@ -443,6 +487,7 @@ class Service:
             "tool_clash": self.tool_clash(status),
             "tools_blocked": self.tools_blocked(status),
             "limits": limits_from(status),
+            "z_mode": z_mode(status),
             "pause": PAUSE_TEXT,
             "cancel_after": CANCEL_AFTER,
             "notes": [self.data["broken"]] if self.data.get("broken") else [],

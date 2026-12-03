@@ -114,7 +114,20 @@ START_PROLOGUE = """\
     RESPOND TYPE=error MSG="PRINT_START: TOOL={raw_tool} is not a tool number, no tool loaded. Use the value from the slicer (issue 12)."
   {%% endif %%}
   {%% set ps_vars = printer['gcode_macro PRINT_START'] if 'gcode_macro PRINT_START' in printer else {} %%}
-%(live_ok)s  {%% set level = params.LEVEL|default(ps_vars.mesh_every_print|default(1))|int %%}
+%(live_ok)s  # Z before the print, as Kiln's PRINT_START (plugin API 1.14): the mode
+  # saved with KILN_Z_MODE (mesh, auto, stock); none saved, or a Kiln
+  # without KILN_Z_MODE: mesh_every_print as before (and _CHECK_Z_APPLY's
+  # apply_drift, no MODE=). The file's LEVEL= wins for this print: 1
+  # meshes, 0 probes the centre (auto in mode auto, else stock). Only the
+  # blocks that leave it to Kiln follow it (docs/design.md, "Z mode").
+  {%% set zhave = 'gcode_macro KILN_Z_MODE' in printer and 'save_variables' in printer %%}
+  {%% set zsaved = printer.save_variables.variables.kiln_z_mode|default('')|string|lower if zhave else '' %%}
+  {%% set zknown = zsaved in ['mesh', 'auto', 'stock'] %%}
+  {%% set zmode = zsaved if zknown else ('mesh' if ps_vars.mesh_every_print|default(1)|int else 'stock') %%}
+  {%% set zlevel = 1 if zmode == 'mesh' else 0 %%}
+  {%% set level = params.LEVEL|default(zlevel)|int %%}
+  {%% set zcheck = 'auto' if zmode == 'auto' else ('stock' if zknown else '') %%}
+  {%% set zfile = zhave and 'LEVEL' in params and level != zlevel %%}
   {%% set adaptive = params.ADAPTIVE|default(ps_vars.adaptive_mesh|default(1))|int %%}
   {%% set bed_from = printer.heater_bed.temperature %%}
   {%% set box = printer['gcode_macro _PURGE_BOX_POS'] %%}
@@ -252,6 +265,12 @@ def _param(b, p, live):
     return live_expr(name, v, live)
 
 
+# _CHECK_Z_APPLY's MODE= (through _KILN_SEQ_MESH) when a Z mode is saved,
+# FILE=1 when the file's LEVEL= overrode it (the prologue's zcheck, zfile)
+Z_MODE_ARG = "{(' MODE=' ~ zcheck) if zcheck else ''}"
+Z_FILE_ARG = "{' FILE=1' if zfile else ''}"
+
+
 def start_block_lines(b, settings, i=0, live=()):
     t, p = b["type"], b["params"]
     cat = CATALOG[t]
@@ -340,12 +359,21 @@ def start_block_lines(b, settings, i=0, live=()):
         out = ["{% if change %}"] + ["  " + x for x in out] + [
             "  " + load, "  _PRINT_START_CHECK", "{% endif %}"]
     elif t == "zcheck":
-        out += ["_KILN_SEQ_MESH MESH=0 ADAPTIVE=0", "_PRINT_START_CHECK"]
+        # The centre probe as a file's LEVEL=0 gets it: the saved mode
+        # says what is done with the drift (auto: applied within 0.30 mm,
+        # else a mesh of the print area; mesh or stock: as stock); no mode
+        # saved or no KILN_Z_MODE: apply_drift, as before
+        out += ["_KILN_SEQ_MESH MESH=0 ADAPTIVE=0" + Z_MODE_ARG,
+                "_PRINT_START_CHECK"]
     elif t == "mesh":
         if p["mode"] == "auto":
-            out.append("_KILN_SEQ_MESH MESH={level} ADAPTIVE={adaptive}")
+            # Kiln's choice: the file's LEVEL=, else the saved Z mode, as
+            # Kiln's PRINT_START calls _PRINT_START_MESH
+            out.append("_KILN_SEQ_MESH MESH={level} ADAPTIVE={adaptive}"
+                       + Z_MODE_ARG + Z_FILE_ARG)
         else:
-            out.append("_KILN_SEQ_MESH MESH=1 ADAPTIVE=%d"
+            # The area the user picked: a mesh whatever the mode
+            out.append("_KILN_SEQ_MESH MESH=1 ADAPTIVE=%d BLOCK=1"
                        % (1 if p["mode"] == "adaptive" else 0))
         out.append("_PRINT_START_CHECK")
     elif t == "prime_line":
@@ -488,14 +516,23 @@ gcode:
   G90
   G1 X{x} Y{y} Z{z} F{f|round|int}
 
-# The Z measurement (_PRINT_START_MESH): MESH=1 a new mesh (ADAPTIVE=1 the
-# print area), noted as done for this print (issue #73); MESH=0 the stock
-# centre Z check.
+# The Z measurement (_PRINT_START_MESH, plugin API 1.14): MESH=1 a new
+# mesh (ADAPTIVE=1 the print area), noted as done for this print (issue
+# #73); MESH=0 one tare and probe at the bed centre, then _CHECK_Z_APPLY
+# with MODE= (auto or stock, KILN_Z_MODE) when given, else its
+# apply_drift. FILE=1: the file's LEVEL= chose it over the saved mode;
+# BLOCK=1: a Bed mesh block with its own area, whatever the mode. Both
+# are said in the "Z before print:" line.
 [gcode_macro _KILN_SEQ_MESH]
 gcode:
   {% set mesh = params.MESH|default(1)|int %}
   {% set adaptive = params.ADAPTIVE|default(1)|int %}
+  {% set file = params.FILE|default(0)|int %}
+  {% set note = (' (LEVEL=' ~ mesh ~ ' from the file)') if file else (' (the Bed mesh block of this sequence)' if params.BLOCK|default(0)|int else '') %}
   G90
+  {% if mesh %}
+    RESPOND MSG="Z before print: mesh of the {'print area' if adaptive else 'whole bed'}{note}"
+  {% endif %}
   {% if mesh and adaptive %}
     _PRINT_STATUS MSG="Bed mesh: print area"
     BED_MESH_CALIBRATE ADAPTIVE=1
@@ -512,7 +549,7 @@ gcode:
     G1 X107.5 Y107.5 F30000
     WEIGHT_TARE
     PROBE
-    _CHECK_Z_APPLY
+    _CHECK_Z_APPLY{(' MODE=' ~ params.MODE|string|lower) if 'MODE' in params else ''}{' FILE=1' if file else ''}
   {% endif %}
 
 # The retraction the start left, when the prime line didn't put it back

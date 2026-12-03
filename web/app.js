@@ -322,6 +322,19 @@
     if (v === 'off') return 'off';
     return v + ' C';
   }
+  // Kiln's saved Z mode (KILN_Z_MODE, plugin API 1.14) as the generated
+  // start reads it (service.z_mode)
+  function zMode() {
+    return (S.state && S.state.z_mode) || {mode: 'mesh', probe: 'stock', auto_max: 0.3,
+      text: 'Kiln\'s Z mode: unknown'};
+  }
+  function zModeText() { return zMode().text; }
+  function probeText(probe) {
+    if (probe === 'auto') return 'the drift applied within ' + zMode().auto_max.toFixed(2) +
+      ' mm, else a mesh of the print area';
+    if (probe === 'drift') return 'the drift applied between -0.5 and 2.0 mm (apply_drift)';
+    return 'as stock: the drift shown, not applied';
+  }
   function describe(b) {
     var p = b.params;
     switch (b.type) {
@@ -344,8 +357,17 @@
         var slot = lane && i && i.start_tool !== null ? lane.map[String(i.start_tool)] : null;
         return t + (slot ? ' from slot ' + slot : '') + ', flush ' +
           (p.flush === 'auto' ? 'auto' : p.flush + ' mm');
-      case 'mesh': return {auto: 'The file\'s / Kiln\'s choice (print area; Z check with LEVEL=0)',
-        adaptive: 'Print area', full: 'Whole bed'}[p.mode];
+      case 'mesh':
+        if (p.mode !== 'auto') return (p.mode === 'full' ? 'Whole bed' : 'Print area') +
+          ', whatever Kiln\'s Z mode';
+        return zModeText() + ': ' + {mesh: 'a mesh of the ' +
+          (zMode().adaptive === 0 ? 'whole bed' : 'print area'),
+          auto: 'the centre probe (' + probeText('auto') + ')',
+          stock: 'the centre probe (' + probeText(zMode().probe) + ')'}[zMode().mode] +
+          '. A file\'s LEVEL= wins for that print';
+      case 'zcheck':
+        return 'Centre probe, ' + probeText(zMode().mode === 'auto' ? 'auto' :
+          zMode().probe) + ' (' + zModeText() + ')';
       case 'dwell': return p.seconds + ' s';
       case 'custom': return (p.gcode || '').split('\n').length + ' line(s)';
       case 'park_end': return 'Bed ' + p.lift + ' mm down, head to X' + p.x + ' Y' + p.y;
@@ -637,6 +659,11 @@
       auto ? el('span', {class: 'muted small', text: ' (from the IFS now)'}) : null
     ]);
     box.appendChild(tog);
+    var zm = zMode();
+    box.appendChild(el('p', {class: 'muted small zmode', text: zm.text + '. Bed mesh blocks ' +
+      'set to auto and Z check blocks follow it; a Bed mesh block with its own area meshes ' +
+      'whatever the mode.' + (zm.kiln ? ' Change it in the console: KILN_Z_MODE ' +
+      'MODE=mesh, auto or stock.' : '')}));
     return box;
   }
 

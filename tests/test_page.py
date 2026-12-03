@@ -42,6 +42,19 @@ class Page(unittest.TestCase):
         self.assertIn("Reset learned times", out)
         self.assertIn("default", out)
 
+    def test_z_mode(self):
+        # The start tab names the saved Z mode (KILN_Z_MODE, plugin API
+        # 1.14) and what the default's Bed mesh block does with it; without
+        # KILN_Z_MODE it says mesh_every_print decides
+        out = self.smoke("1.14", ["--z-mode", "auto"])
+        self.assertIn("Kiln's Z mode: auto (saved with KILN_Z_MODE)", out)
+        self.assertIn("the drift applied within 0.30 mm, else a mesh of "
+                      "the print area", out)
+        self.assertIn("KILN_Z_MODE MODE=mesh, auto or stock", out)
+        out = self.smoke()
+        self.assertIn("This Kiln has no KILN_Z_MODE (before plugin API "
+                      "1.14): mesh_every_print 1 decides (mesh)", out)
+
     def test_read_only(self):
         out = self.smoke("1.12")
         self.assertIn("This Kiln OS has plugin API 1.12", out)

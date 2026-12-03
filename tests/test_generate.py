@@ -29,6 +29,9 @@ from kiln_sequences_lib import blocks, generate, store  # noqa: E402
 
 with open(kseq.fixture("print_start_v12.cfg")) as f:
     V12 = kseq.read_cfg(f.read())
+# Kiln's start before the Z mode (plugin API 1.13, no KILN_Z_MODE)
+with open(kseq.fixture("print_start_v12_beccd720.cfg")) as f:
+    V12_113 = kseq.read_cfg(f.read())
 
 
 def gen_cp(data=None, **kw):
@@ -229,6 +232,153 @@ class DefaultMatchesKiln(unittest.TestCase):
                 kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
                             pr, params)
             self.assertEqual(str(a.exception), str(b.exception))
+
+
+Z_MODES = ("", "mesh", "auto", "stock")
+LEVELS = ({}, {"LEVEL": 0}, {"LEVEL": 1}, {"ADAPTIVE": 0},
+          {"LEVEL": 1, "ADAPTIVE": 0})
+
+
+def start_with(*types_params):
+    """Kiln's default start with its Bed mesh block replaced by these
+    blocks ((type, params) pairs)."""
+    d = store.empty()
+    seq = blocks.kiln_default("start")
+    i = next(i for i, b in enumerate(seq["blocks"]) if b["type"] == "mesh")
+    seq["blocks"][i:i + 1] = [blocks.block(t, **p) for t, p in types_params]
+    store.set_default(d, "start", blocks.normalize(seq, "start"))
+    return d
+
+
+def z_lines(lines):
+    return [x for x in lines if x.startswith("_KILN_SEQ_MESH")]
+
+
+class ZMode(unittest.TestCase):
+    """The saved Z mode (KILN_Z_MODE, plugin API 1.14): the default start
+    does what Kiln's PRINT_START does in every mode, with every LEVEL= /
+    ADAPTIVE= and with mesh_every_print 0; a Kiln without KILN_Z_MODE gets
+    the start from before (no MODE=, mesh_every_print); a Bed mesh block
+    with its own area meshes whatever the mode; a Z check block probes the
+    centre as a file's LEVEL=0 does (auto in mode auto, else stock)."""
+
+    def both(self, kiln, params, variables=None, **state):
+        pr = kseq.printer_state(**state)
+        theirs = kseq.render(kiln, "gcode_macro PRINT_START", pr, params,
+                             variables=variables)
+        if variables:
+            pr = with_vars(pr, variables)
+        ours = kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                           pr, params)
+        return kseq.steps(ours), kseq.steps(theirs)
+
+    def test_default_follows_every_mode(self):
+        for zm in Z_MODES:
+            for extra in LEVELS:
+                for mep in (1, 0):
+                    params = dict(PARAMS, **extra)
+                    ours, theirs = self.both(
+                        V12, params, {"mesh_every_print": mep}, z_mode=zm)
+                    self.assertEqual(ours, theirs, (zm, extra, mep))
+
+    def test_default_mesh_calls(self):
+        """What the mode turns the default's Bed mesh (auto) block into."""
+        want = {
+            ("", ()): "MESH MESH=1 ADAPTIVE=1",
+            ("mesh", ()): "MESH MESH=1 ADAPTIVE=1 MODE=stock",
+            ("auto", ()): "MESH MESH=0 ADAPTIVE=1 MODE=auto",
+            ("stock", ()): "MESH MESH=0 ADAPTIVE=1 MODE=stock",
+            ("mesh", (("LEVEL", 0),)): "MESH MESH=0 ADAPTIVE=1 MODE=stock FILE=1",
+            ("auto", (("LEVEL", 0),)): "MESH MESH=0 ADAPTIVE=1 MODE=auto",
+            ("auto", (("LEVEL", 1),)): "MESH MESH=1 ADAPTIVE=1 MODE=auto FILE=1",
+            ("", (("LEVEL", 0),)): "MESH MESH=0 ADAPTIVE=1 FILE=1",
+        }
+        for (zm, extra), call in want.items():
+            ours, _ = self.both(V12, dict(PARAMS, **dict(extra)), z_mode=zm)
+            self.assertIn(call, ours, (zm, extra))
+
+    def test_old_kiln_unchanged(self):
+        """No KILN_Z_MODE (plugin API 1.13): the start from before, the
+        same steps as that Kiln's PRINT_START, no MODE= or FILE=, even
+        with a kiln_z_mode left in variables.cfg (a downgrade)."""
+        for extra in LEVELS:
+            for mep in (1, 0):
+                params = dict(PARAMS, **extra)
+                ours, theirs = self.both(
+                    V12_113, params, {"mesh_every_print": mep}, z_mode=None)
+                self.assertEqual(ours, theirs, (extra, mep))
+                pr = with_vars(kseq.printer_state(z_mode=None),
+                               {"mesh_every_print": mep})
+                pr["save_variables"]["variables"]["kiln_z_mode"] = "auto"
+                lines = kseq.render(
+                    gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT", pr,
+                    params)
+                for ln in z_lines(lines):
+                    self.assertNotIn("MODE=", ln)
+                    self.assertNotIn("FILE=", ln)
+
+    def test_no_save_variables(self):
+        """KILN_Z_MODE without [save_variables] (not on Kiln, but no
+        error): as no mode saved."""
+        pr = kseq.printer_state(z_mode="auto")
+        del pr["save_variables"]
+        pr["configfile"]["settings"].pop("ifs")
+        lines = kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                            pr, PARAMS)
+        self.assertEqual(z_lines(lines), ["_KILN_SEQ_MESH MESH=1 ADAPTIVE=1"])
+
+    def test_explicit_mesh_wins(self):
+        """A Bed mesh block with its own area meshes that area in every
+        mode, also with LEVEL=0 in the file; no MODE= (no centre probe)."""
+        for area, adaptive in (("full", 0), ("adaptive", 1)):
+            d = start_with(("mesh", {"mode": area}))
+            for zm in Z_MODES + (None,):
+                for extra in ({}, {"LEVEL": 0}):
+                    lines = kseq.render(
+                        gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                        kseq.printer_state(z_mode=zm), dict(PARAMS, **extra))
+                    self.assertEqual(z_lines(lines), [
+                        "_KILN_SEQ_MESH MESH=1 ADAPTIVE=%d BLOCK=1" % adaptive],
+                        (area, zm, extra))
+
+    def test_zcheck_block_follows_mode(self):
+        """A Z check block: the centre probe with the mode's handling of
+        the drift (as a file's LEVEL=0): auto in mode auto, stock in mesh
+        and stock; none saved or no KILN_Z_MODE: no MODE= (apply_drift)."""
+        d = start_with(("zcheck", {}))
+        want = {"": "", "mesh": " MODE=stock", "auto": " MODE=auto",
+                "stock": " MODE=stock", None: ""}
+        for zm, arg in want.items():
+            for extra in ({}, {"LEVEL": 1}, {"LEVEL": 0}):
+                lines = kseq.render(
+                    gen_cp(d), "gcode_macro _KILN_SEQ_START_DEFAULT",
+                    kseq.printer_state(z_mode=zm), dict(PARAMS, **extra))
+                self.assertEqual(z_lines(lines), [
+                    "_KILN_SEQ_MESH MESH=0 ADAPTIVE=0" + arg], (zm, extra))
+
+    def test_helper_matches_print_start_mesh(self):
+        """_KILN_SEQ_MESH renders as Kiln's _PRINT_START_MESH for every
+        call the start makes; BLOCK=1 only adds its note to the line."""
+        cp = gen_cp()
+        pr = kseq.printer_state()
+        for mesh in (0, 1):
+            for adaptive in (0, 1):
+                for extra in ({}, {"MODE": "auto"}, {"MODE": "stock"},
+                              {"FILE": 1}, {"MODE": "stock", "FILE": 1}):
+                    params = dict({"MESH": mesh, "ADAPTIVE": adaptive},
+                                  **extra)
+                    ours = kseq.render(cp, "gcode_macro _KILN_SEQ_MESH", pr,
+                                       params)
+                    theirs = kseq.render(V12, "gcode_macro _PRINT_START_MESH",
+                                         pr, params)
+                    self.assertEqual(ours, theirs, params)
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_MESH", pr,
+                            {"MESH": 1, "ADAPTIVE": 0, "BLOCK": 1})
+        self.assertIn('RESPOND MSG="Z before print: mesh of the whole bed '
+                      '(the Bed mesh block of this sequence)"', lines)
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_MESH", pr,
+                            {"MESH": 0, "ADAPTIVE": 0, "MODE": "auto"})
+        self.assertIn("_CHECK_Z_APPLY MODE=auto", lines)
 
 
 def start_with_swap(when):

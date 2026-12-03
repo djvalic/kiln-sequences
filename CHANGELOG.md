@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.3
+
+- **The print start follows Kiln's Z mode.** Kiln OS v1.2.0-rc5 (plugin
+  API 1.14) saves what happens to Z before each print: `KILN_Z_MODE
+  MODE=mesh|auto|stock`. Up to 0.2.2 a Sequences start ignored it and
+  did what `mesh_every_print` said, without a word, so `auto` or `stock`
+  only worked with Kiln's own start. Now the generated start reads the
+  saved mode the way Kiln's `PRINT_START` does: mesh meshes the print
+  area; auto probes the bed centre and applies the difference when it
+  is at most 0.30 mm, otherwise it meshes the print area; stock runs the
+  stock centre check. A file's `PRINT_START LEVEL=` still wins for that
+  print. The console shows the same "Z before print: ..." line as with
+  Kiln's start.
+- **Which blocks follow the mode:** a Bed mesh block set to auto (Kiln's
+  default has one) does what the mode says. A Bed mesh block set to a
+  fixed area (print area or whole bed) always meshes that area, in every
+  mode, and its console line says it came from that block. A Z check
+  block stays a centre probe; the mode decides what happens to the
+  difference (auto: applied within 0.30 mm, else a mesh of the print
+  area; mesh or stock: shown, not applied, as stock).
+- **Older Kiln OS:** without `KILN_Z_MODE` (plugin API 1.13 and below)
+  the start does what it did before. `requires_os` stays 1.12.
+- **Page:** the start tab says which Z mode is in use ("Kiln's Z mode:
+  auto (saved with KILN_Z_MODE)", or that this Kiln has none), and the
+  Bed mesh and Z check blocks say what they do in that mode. The time
+  estimate counts a centre probe instead of a mesh in auto and stock.
+- Tests: `tests/fixtures/print_start_v12.cfg` is Kiln rc5's print start
+  (with the Z mode); the one before it is kept as
+  `print_start_v12_beccd720.cfg`. The default start matches Kiln's in
+  every mode, with every `LEVEL=`/`ADAPTIVE=` and with
+  `mesh_every_print` 0, and matches the older start on a Kiln without
+  `KILN_Z_MODE`. `_KILN_SEQ_MESH` renders the same as Kiln's
+  `_PRINT_START_MESH`. There are tests for fixed-area meshes and Z check
+  blocks in every mode, the page's mode line, and a klippy batch case
+  (`tests/emu_klippy_batch.sh` seq09) with the mode set to auto.
+  `tools/dev_server.py --z-mode` sets up a stand-in printer with a saved
+  mode.
+
 ## 0.2.2
 
 - Switching the plugin off now takes "Sequences" out of Mainsail's menu.

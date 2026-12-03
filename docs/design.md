@@ -43,6 +43,11 @@ as `macro-pack` / `kiln-macro-pack`). As an official Kiln plugin it uses
   whose `requires_os` is newer than the system's (`docs/plugin-api.md`,
   "ENABLE_PLUGIN refuses an incompatible plugin"). With 1.13 the read-only
   fallback could never be shown.
+- **Plugin API 1.14** (Kiln OS v1.2.0-rc5) adds the saved Z mode
+  (`KILN_Z_MODE`). The generated start follows it where it exists and
+  does what it did before where it doesn't (a Jinja `in printer` guard,
+  "Z mode" under "Block model"), so neither `requires_os` nor the
+  editing API changes for it.
 - **Where the version comes from:** `printer.ad5x_plugins.api_version`,
   else `AD5X_PLUGIN_API` in `/usr/lib/os-release`. When neither is known,
   the page is read-only, but the cfg keeps the stored switches.
@@ -261,8 +266,11 @@ Start blocks:
   anyway. The safety rules treat the block as it is placed (hot nozzle
   before it), and the IFS lane checks the same slot
   (`printer.ifs.tool_map`) the load uses.
-- **Z check (bed centre).**
-- **Bed mesh:** auto / adaptive / full.
+- **Z check (bed centre):** tare and probe at the centre, then
+  `_CHECK_Z_APPLY` with the saved Z mode's handling of the drift ("Z
+  mode" below).
+- **Bed mesh:** auto (Kiln's choice: the file's `LEVEL=`, else the saved
+  Z mode) / adaptive / full (that area, whatever the mode).
 - **Prime line.**
 - **Wait:** seconds.
 - **Custom G-code:** advanced only. Plain commands, at most 20 lines.
@@ -275,6 +283,71 @@ its steps is a later item.
 
 **End blocks:** Retract/lift/park (lift, X, Y), Heaters off, Part fan
 off, Motors off, Wait, Custom.
+
+### Z mode (KILN_Z_MODE, plugin API 1.14)
+
+Kiln OS v1.2.0-rc5 (plugin API 1.14, issue #111) saves what happens to Z
+before each print: `KILN_Z_MODE MODE=mesh|auto|stock`, kept as the save
+variable `kiln_z_mode`. Kiln's `PRINT_START` (macros/print_start.cfg)
+reads it; the generated start reads it the same way (owner's choice,
+2026-12-02), so a user who picks auto or stock gets it with a Sequences
+start too. Up to v0.2.2 the generated start called `_CHECK_Z_APPLY`
+without `MODE=` and only knew `mesh_every_print`, so auto and stock were
+ignored without a word.
+
+- **Resolved at run time, in the start prologue** (`generate.START_PROLOGUE`),
+  with Kiln's own lines: `zsaved` is `kiln_z_mode` when the printer has
+  `gcode_macro KILN_Z_MODE` (and `save_variables`), else empty; a valid
+  one is the mode, otherwise `mesh_every_print` decides (1 mesh, 0
+  stock) and no `MODE=` is passed, so `_CHECK_Z_APPLY` keeps its
+  `apply_drift`. `level` is the file's `LEVEL=`, else 1 in mode mesh and
+  0 otherwise; `zcheck` is `auto` in mode auto, `stock` with any other
+  saved mode, empty with none; `zfile` (passed as `FILE=1`) when the
+  file's `LEVEL=` overrode the mode.
+- **Old Kiln (no `KILN_Z_MODE`, API 1.13 and below):** the `in printer`
+  guard keeps the start as it was: `mesh_every_print`, no `MODE=` or
+  `FILE=`. A `kiln_z_mode` left in variables.cfg after a downgrade is
+  not used. So `requires_os` stays 1.12 and editing still needs 1.13.
+- **The saved variable, not `KILN_Z_MODE.mode`:** Kiln's start reads
+  `kiln_z_mode`; `KILN_Z_MODE`'s `mode` is the same value with the
+  legacy mode filled in, but it is empty for about a second after
+  Klipper starts and its legacy `stock` would pass `MODE=stock` where
+  Kiln's start passes none (apply_drift). Reading the saved variable keeps
+  the two starts the same in every case. The page reads the same
+  (`service.z_mode`).
+- **Which blocks follow it (the rule for explicit blocks):** a block
+  follows the mode only where it leaves the choice to Kiln. A block that
+  names what it does keeps doing it.
+  - **Bed mesh, area auto** (Kiln's default has it): exactly Kiln's
+    `_PRINT_START_MESH MESH={level} ADAPTIVE={adaptive} [MODE=] [FILE=1]`
+    call. Mode mesh: a mesh; auto: the centre probe, applied within
+    `auto_max` (0.30 mm), else a mesh of the print area; stock: the stock
+    centre check. The file's `LEVEL=` wins, as in Kiln.
+  - **Bed mesh, area print area / whole bed:** always that mesh, in every
+    mode and also with `LEVEL=0` in the file (as before). `BLOCK=1` only
+    puts "(the Bed mesh block of this sequence)" in the "Z before print:"
+    line, so the console says why the mode didn't apply. A mesh is never
+    less safe than a centre check, so the explicit choice wins.
+  - **Z check:** it stays a centre probe, and the mode says what is done
+    with the drift, as for a file's `LEVEL=0` in Kiln's start: mode auto
+    `MODE=auto` (applied within 0.30 mm, else `_CHECK_Z_APPLY` meshes the
+    print area itself), modes mesh and stock `MODE=stock` (shown, not
+    applied; more than `max_rise` above the mesh stops the start), none
+    saved or no `KILN_Z_MODE`: no `MODE=` (apply_drift, as before).
+- **`_KILN_SEQ_MESH`** is Kiln 1.14's `_PRINT_START_MESH` under the
+  plugin's name (renders the same for every call the start makes,
+  `tests/test_generate.py` `ZMode`), plus `BLOCK=1`.
+- **The page** shows the mode in use under the start's settings
+  (`state.z_mode.text`, e.g. "Kiln's Z mode: auto (saved with
+  KILN_Z_MODE)"), and the Bed mesh (auto) and Z check blocks say what
+  they do in it. Without `KILN_Z_MODE`: "This Kiln has no KILN_Z_MODE
+  (before plugin API 1.14): mesh_every_print 1 decides (mesh)". The page
+  doesn't change the mode: that is Kiln's setting (`KILN_Z_MODE MODE=` in
+  the console).
+- **Safety rules:** unchanged. Both a mesh and a centre probe count as
+  the Z check before the prime line, and both run at the place the block
+  stands, so `probe_cold` and `probe_first` see the same sequence in every
+  mode.
 
 **Kiln's defaults:**
 
@@ -426,7 +499,8 @@ every switch off: none of Kiln's macros is defined
 - **The start prologue** is print_start.cfg's own parameter handling and
   checks:
   - BED/EXTRUDER/TOOL validation;
-  - LEVEL/ADAPTIVE taken from the file or from PRINT_START's variables;
+  - the Z mode (`zhave`, `zmode`, `level`, `zcheck`, `zfile`, "Z mode"
+    above) and ADAPTIVE from the file or PRINT_START's `adaptive_mesh`;
   - the first-colour `change` rule;
   - `slicer_purges` / `owed` (the purge's retraction, owed only when the
     first colour changes and the slicer doesn't purge);
@@ -540,7 +614,11 @@ the slug log on kiln-host and the factory config).
 - **Soak** uses ad5x_soak's own `soak_seconds`: the calibration's settle
   time for the nearest temperature, else seconds per degree, capped. Time
   since the bed reached its temperature is subtracted.
-- **Probing:** points × samples × 3 s + 1.5 s moves + a tare. The
+- **Probing:** points × samples × 3 s + 1.5 s moves + a tare. A Bed
+  mesh (auto) block is a mesh or a centre probe as the Z mode and the
+  file's `LEVEL=` say (`service.context` `level`). A centre probe in
+  mode auto is estimated as the probe: the mesh it runs instead when the
+  bed is more than 0.30 mm off isn't foreseen. The
   adaptive point count comes from the file's `EXCLUDE_OBJECT_DEFINE` area
   (the slug: 3×3, as the log shows).
 - **Moves** are distance over speed (Z at the bed speed). **Purge and
@@ -659,7 +737,16 @@ Checked:
     the line;
   - a file whose start sets the first colour's flush (120): Kiln 1.13's
     `_PRINT_START_TOOL` (added to the case's local.cfg when the tree's
-    has no `FLUSH=`) hands `FLUSH=120` to the `IFS_SWAP` stand-in.
+    has no `FLUSH=`) hands `FLUSH=120` to the `IFS_SWAP` stand-in;
+  - on a tree with `KILN_Z_MODE` (1.14), `KILN_Z_MODE MODE=auto` before
+    the print: the default's Bed mesh block runs `_CHECK_Z_APPLY
+    MODE=auto` ("Z before print: auto, centre ... applied"), and the
+    default case says "Z before print: mesh of the print area".
+
+  v0.2.3 ran it on the Rust port's tree with Kiln rc5-merge e86aed85
+  (`be-19-rc5`: all nine cases and the kiln-host config check pass) and
+  on a tree before 1.14 (`be-18-async-late`: the eight cases pass, the
+  Z mode case is skipped, the default meshes as before).
 
   The marks run in every case. A test-only PRINT_END shows 18 entries
   after the start on the already-loaded path and 20 when the first colour
@@ -718,10 +805,11 @@ generated macros use them.
 | `_PRINT_START_CHECK` | none; raises "Print start cancelled" when `printer.ad5x_soak.cancel` | after homing, each wait, the first colour, the soak, the Z check / mesh |
 | `_KILN_START_DONE` | `RESET=1` (start prologue, end sequence); `STEP=mesh` (after a mesh, issue #73) | prologue, `_KILN_SEQ_MESH`, end |
 | `_SET_GCODE_OFFSET` | `Z=0` (the base SET_GCODE_OFFSET Kiln renames; no zoffset save) | prologue |
-| `_CHECK_Z_APPLY` | none; plus its variable `drift`, set with `SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY VARIABLE=drift VALUE=0` | prologue (drift), Z check |
+| `_CHECK_Z_APPLY` | none (API 1.13); 1.14: `MODE=auto\|stock` when a Z mode is saved, `FILE=1` when the file's `LEVEL=` overrode it (through `_KILN_SEQ_MESH`, as Kiln's `_PRINT_START_MESH`); plus its variable `drift`, set with `SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY VARIABLE=drift VALUE=0` | prologue (drift), Z check, Bed mesh (auto) when it probes the centre |
+| `KILN_Z_MODE` (1.14) | not called; `'gcode_macro KILN_Z_MODE' in printer` tells a 1.14 Kiln, and the save variable `kiln_z_mode` is the mode (Kiln's `docs/plugin-api.md`, "Save variables"). The page also reads its `mode`/`source` and `_CHECK_Z_APPLY`'s `apply_drift`, `auto_max` | prologue, `service.z_mode` |
 | `_APPLY_Z_OFFSET` | none (`DRIFT=` not used) | after a mesh |
 | `_PRINT_START_TOOL` | `CHANNEL=<slot>`, and `FLUSH=<mm>` for a set flush; the first colour's load, replaceable in local.cfg. **Now available:** API 1.13 (Kiln OS v1.2.0-rc1) passes `FLUSH=` on to `IFS_SWAP`, so a set flush keeps a local.cfg version too (used from v0.2.1) | the first-colour block |
-| `printer["gcode_macro PRINT_START"]` variables | read: `mesh_every_print`, `adaptive_mesh` (start prologue); `standby_temp`, `brush_temp`, `retract`, `z_speed`, `z_lift`, `box_z`, `soak_per_degree`, `soak_max`, `soak_mode`, `soak_points` (reading the current sequence; at run time while live and confirmed) | prologue, `current.py`, `service.live_check` |
+| `printer["gcode_macro PRINT_START"]` variables | read: `mesh_every_print` (only while no Z mode is saved, or without `KILN_Z_MODE`), `adaptive_mesh` (start prologue); `standby_temp`, `brush_temp`, `retract`, `z_speed`, `z_lift`, `box_z`, `soak_per_degree`, `soak_max`, `soak_mode`, `soak_points` (reading the current sequence; at run time while live and confirmed) | prologue, `current.py`, `service.live_check` |
 
 Already public, used as documented: `_PRINT_STATUS [MSG=]`,
 `_PURGE_WIPE`, `_NOZZLE_BRUSH`, `_PRIME_LINE` and its variable `owed`,
@@ -779,7 +867,10 @@ ARM=1`, `WEIGHT_TARE`, `printer.ifs` (`tool_map`, `channel`,
   with the settle, which passes (`tests/test_current.py`,
   `test_v12_probe_soak_flagged`: the old layout stays flagged, the new
   one passes). `tests/fixtures/print_start_v12.cfg` is now beccd720's,
-  `print_start_v12_51370e1b.cfg` the old one.
+  `print_start_v12_51370e1b.cfg` the old one. Since v0.2.3
+  `print_start_v12.cfg` is Kiln rc5's (c3132557, the Z mode) and
+  beccd720's is `print_start_v12_beccd720.cfg`, which the default must
+  still match on a Kiln without `KILN_Z_MODE`.
 - **Review of 90efe79 (macro review), fixed:** a file name with
   `;`, `"` or a trailing `\` broke the dispatcher's warning line, which
   ended the print start instead of falling back (`SAFE_KEY`); a swap with

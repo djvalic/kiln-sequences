@@ -17,7 +17,7 @@ import kseq  # noqa: E402
 from kiln_sequences_lib import blocks, estimate, gcodefile  # noqa: E402
 from kiln_sequences_lib import constants as C  # noqa: E402
 from kiln_sequences_lib.ifslane import flush_volume  # noqa: E402
-from kiln_sequences_lib.service import context  # noqa: E402
+from kiln_sequences_lib.service import context, z_mode  # noqa: E402
 
 SLUG = gcodefile.parse(kseq.fixture("slug_curled_up_NOBRIMS.gcode"))
 WOLF = gcodefile.parse(kseq.fixture("Square_Wolf.gcode"))
@@ -37,6 +37,66 @@ class Soak(unittest.TestCase):
         self.assertEqual(estimate.soak_seconds(110, 25, None, 3, 200)[0], 200)
         self.assertEqual(estimate.soak_seconds(
             60, 25, {"60": {"settle": "x"}}, 3, 600)[0], 105)
+
+
+def z_status(saved=None, kiln=True, mesh_every_print=1, apply_drift=0):
+    st = {"gcode_macro PRINT_START": {"mesh_every_print": mesh_every_print,
+                                      "adaptive_mesh": 1},
+          "gcode_macro _CHECK_Z_APPLY": {"apply_drift": apply_drift,
+                                         "auto_max": 0.3},
+          "save_variables": {"variables": {}}}
+    if kiln:
+        st["gcode_macro KILN_Z_MODE"] = {"mode": saved or "mesh",
+                                         "source": "saved" if saved else
+                                         "default"}
+    if saved is not None:
+        st["save_variables"]["variables"]["kiln_z_mode"] = saved
+    return st
+
+
+class ZModeStatus(unittest.TestCase):
+    """The page's and the estimator's Z mode: the rule the generated
+    start renders (KILN_Z_MODE's saved mode on plugin API 1.14, else
+    mesh_every_print)."""
+
+    def test_modes(self):
+        for saved, mode, probe in (("mesh", "mesh", "stock"),
+                                   ("auto", "auto", "auto"),
+                                   ("stock", "stock", "stock"),
+                                   ("AUTO", "auto", "auto")):
+            z = z_mode(z_status(saved))
+            self.assertEqual((z["mode"], z["probe"], z["saved"]),
+                             (mode, probe, True), saved)
+            self.assertIn("saved with KILN_Z_MODE", z["text"])
+
+    def test_none_saved_and_old_kiln(self):
+        z = z_mode(z_status(None, mesh_every_print=0, apply_drift=1))
+        self.assertEqual((z["mode"], z["probe"], z["saved"], z["kiln"]),
+                         ("stock", "drift", False, True))
+        z = z_mode(z_status("junk"))
+        self.assertEqual((z["mode"], z["saved"]), ("mesh", False))
+        # No KILN_Z_MODE: a kiln_z_mode left in variables.cfg is not used
+        z = z_mode(z_status("auto", kiln=False))
+        self.assertEqual((z["mode"], z["saved"], z["kiln"]),
+                         ("mesh", False, False))
+        self.assertIn("no KILN_Z_MODE", z["text"])
+        self.assertEqual(z_mode({})["mode"], "mesh")
+
+    def test_estimate_follows_mode(self):
+        """Mode auto or stock: the default's Bed mesh (auto) block is a
+        centre probe, far shorter than the mesh; a file's LEVEL= wins."""
+        def mesh_row(st, info=SLUG):
+            ctx = context(info, st, False)
+            e = estimate.estimate_start(blocks.kiln_default("start"), ctx)
+            return [r for r in e["blocks"] if r["type"] == "mesh"][0]
+        mesh = mesh_row(z_status("mesh"))
+        for saved in ("auto", "stock"):
+            row = mesh_row(z_status(saved))
+            self.assertLess(row["time"], mesh["time"] / 2, saved)
+        self.assertEqual(mesh_row(z_status(None))["time"], mesh["time"])
+        lvl1 = dict(SLUG, level=1)
+        self.assertEqual(mesh_row(z_status("stock"), lvl1)["time"],
+                         mesh["time"])
 
 
 class Start(unittest.TestCase):

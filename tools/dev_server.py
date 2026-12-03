@@ -5,11 +5,13 @@ component, from python/kiln_sequences_lib, with a stand-in printer status
 (tests/fixtures/sample_status.json: an IFS with the tool-map mistake of
 2026-12-01, T0 mapped to a magenta PETG slot; plugin API 1.13, --api 1.12
 shows the read-only page; --host kiln-host --os-api 1.13 with --api 1.12
-shows kiln-host of v1.2.0-rc1/rc2, which reports 1.12) and the fixture
-G-code files. Nothing is sent anywhere; Apply and map_tool only answer.
+shows kiln-host of v1.2.0-rc1/rc2, which reports 1.12; --z-mode adds
+KILN_Z_MODE, plugin API 1.14, with that saved mode, "none" none saved) and
+the fixture G-code files. Nothing is sent anywhere; Apply and map_tool only answer.
 
 usage: tools/dev_server.py [--port 7125] [--dir WORKDIR] [--api 1.12]
                            [--host klippy|kiln-host] [--os-api 1.13]
+                           [--z-mode mesh|auto|stock|none]
 Then open http://127.0.0.1:7125/server/kiln_sequences/ui
 """
 import argparse
@@ -146,6 +148,9 @@ def main():
                     help="the Klipper host it reports (1.13 on)")
     ap.add_argument("--os-api", help="AD5X_PLUGIN_API in a stand-in "
                     "os-release (default: none)")
+    ap.add_argument("--z-mode", choices=("mesh", "auto", "stock", "none"),
+                    help="the printer has KILN_Z_MODE (plugin API 1.14) "
+                    "with this mode saved (none: none saved)")
     a = ap.parse_args()
     work = a.dir or tempfile.mkdtemp(prefix="kiln-seq-dev-")
     cfg = os.path.join(work, "config")
@@ -162,6 +167,12 @@ def main():
         status["ad5x_plugins"]["api_version"] = a.api
     if a.host:
         status["ad5x_plugins"]["host"] = a.host
+    if a.z_mode:
+        saved = a.z_mode if a.z_mode != "none" else ""
+        status["gcode_macro KILN_Z_MODE"] = {
+            "mode": saved or "mesh", "source": "saved" if saved else "default"}
+        if saved:
+            status["save_variables"]["variables"]["kiln_z_mode"] = saved
     status["configfile"]["settings"].update(kiln_v12_macros(fx))
     osr = os.path.join(work, "none")
     if a.os_api:
