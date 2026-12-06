@@ -757,7 +757,13 @@ class EndPark(unittest.TestCase):
         if not tree:
             self.skipTest("KILN_OS not set")
         with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
-            kiln = kseq.read_cfg(f.read())
+            text = f.read()
+        if "_PURGE_BOX_POS'].dy %}\n      {% if th.position.y" not in text \
+                and "out_y = 220 + printer['gcode_macro _PURGE_BOX_POS'].dy" not in text:
+            # Kiln OS before v1.2.2: its _PARK_END is the old one (F600, the
+            # diagonal out of the box); the catalog serves those too
+            self.skipTest("Kiln tree older than v1.2.2's _PARK_END")
+        kiln = kseq.read_cfg(text)
 
         def norm(lines):
             out = []
