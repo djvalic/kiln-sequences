@@ -10,7 +10,8 @@
 #   code   the block type (CODES)
 #   a z w  the values its key needs (heat: the heater's temperature when
 #          the block started, the temperature waited for, the wait kind;
-#          the start entry -1: a = the macro's run counter)
+#          park_end: w = park_end_way, 0 for the default way, which writes
+#          no W=; the start entry -1: a = the macro's run counter)
 # A block ends when the next entry starts, so block i lasted
 # t[next] - t[i]. Entries are only written while a print runs; the
 # backend reads the log when a print ends (completed, cancelled or
@@ -61,6 +62,15 @@ def block_code(b):
     return CODES[t]
 
 
+def park_end_way(p):
+    """A park_end block's way as its mark's W: 0 bed LIFT mm down and the
+    head to X/Y (as before v0.2.4, so those marks and the learned
+    "park_end" key stay the same), +1 the bed to the bottom, +2 into the
+    purge box. Params from a store saved before v0.2.4 have neither."""
+    return ((1 if p.get("lower", "by_lift") == "to_bottom" else 0) +
+            (2 if p.get("where", "position") == "purge_box" else 0))
+
+
 def step(v):
     s = C.LEARN_TEMP_STEP
     return int(round(float(v) / s) * s)
@@ -88,6 +98,10 @@ def key_for(code, a=0., z=0., w=0):
         return "probe|%s" % (MESH_KINDS[k] if 0 <= k < 3 else "full")
     if name == "purge_box":
         return "purge_box|%d|%d" % (round(float(a)), round(float(z)))
+    if name == "park_end" and 0 < w < 4:
+        # Bed to the bottom takes far longer than 10 mm down: its own key
+        return "park_end|%s|%s" % ("bottom" if w & 1 else "lift",
+                                   "box" if w & 2 else "xy")
     return name
 
 

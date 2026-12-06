@@ -213,6 +213,49 @@ class InTheEstimate(unittest.TestCase):
         self.assertEqual(e["blocks"][0]["source"], "default")
         self.assertEqual(e["time"], C.PARK_END_TIME)
 
+    def test_end_park_ways(self):
+        """The park's ways (v0.2.4) have their own default times and learn
+        under their own keys; the default way keeps "park_end"."""
+        def end(**way):
+            seq = blocks.kiln_default("end")
+            seq["blocks"][0]["params"].update(way)
+            return blocks.normalize(seq, "end")
+        t = {}
+        for name, way in (("lift", {}), ("bottom", {"lower": "to_bottom"}),
+                          ("box", {"where": "purge_box"}),
+                          ("both", {"lower": "to_bottom",
+                                    "where": "purge_box"})):
+            t[name] = estimate.estimate_end(end(**way))["time"]
+        self.assertEqual(t["lift"], C.PARK_END_TIME)
+        self.assertAlmostEqual(t["bottom"], C.PARK_END_TIME + (
+            C.HOME_Z - 1 - C.PARK_END_PRINT_TOP - C.PARK_END_LIFT) /
+            C.PARK_END_Z_SPEED)
+        self.assertGreater(t["bottom"], t["lift"] + 10)
+        self.assertEqual(t["box"], C.PARK_END_TIME + C.PARK_END_BOX_EXTRA)
+        self.assertAlmostEqual(t["both"], t["bottom"] + C.PARK_END_BOX_EXTRA)
+        # 30 mm down instead of 10: 2 s more at 10 mm/s
+        self.assertAlmostEqual(estimate.estimate_end(end(lift=30))["time"],
+                               C.PARK_END_TIME + 2)
+        # A park saved before v0.2.4 (no lower/where): the default way
+        old = {"kind": "end", "blocks": [{"type": "park_end", "when": "always",
+               "params": {"lift": 10.0, "x": 107.5, "y": 215.0}}]}
+        self.assertEqual(estimate.estimate_end(old)["time"], C.PARK_END_TIME)
+        lt = learn.Learned()
+        for _ in range(3):
+            lt.add("park_end", 11)
+            lt.add("park_end|bottom|box", 31)
+        self.assertEqual(estimate.estimate_end(end(), {"learned": lt})["time"],
+                         11)
+        self.assertEqual(estimate.estimate_end(
+            end(lower="to_bottom", where="purge_box"),
+            {"learned": lt})["time"], 31)
+        e = estimate.estimate_end(end(lower="to_bottom"), {"learned": lt})
+        self.assertEqual(e["blocks"][0]["source"], "default")
+        # A mark log of the both-ways park teaches its key
+        log = [[-1, 0, 0, 1, 0, 0], [100, 100.0, 20, 0, 0, 3],
+               [101, 131.0, 21, 0, 0, 0], [199, 131.5, 0, 0, 0, 0]]
+        self.assertIn(("park_end|bottom|box", 31.0), learn.durations(log))
+
 
 if __name__ == "__main__":
     unittest.main()

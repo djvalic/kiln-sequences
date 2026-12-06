@@ -40,7 +40,7 @@ import hashlib
 from . import VERSION
 from .blocks import CATALOG, KINDS, LIVE_PARAMS, LIVE_VARS, SETTINGS
 from .blocks import kiln_default
-from .learn import END_BASE, END_DONE, START_DONE, block_code
+from .learn import END_BASE, END_DONE, START_DONE, block_code, park_end_way
 
 HEADER = """\
 # kiln-sequences %(version)s: generated, do not edit. Edit the sequences on
@@ -437,8 +437,15 @@ def start_macro(name, seq, label, seq_n=0):
 def end_block_lines(b):
     t, p = b["type"], b["params"]
     if t == "park_end":
-        return ["_KILN_SEQ_PARK_END LIFT=%s X=%s Y=%s" % (
-            _num(p["lift"]), _num(p["x"]), _num(p["y"]))]
+        # The default way writes the line it wrote before v0.2.4 (a store
+        # saved before has no lower/where): the same macro text
+        line = "_KILN_SEQ_PARK_END LIFT=%s X=%s Y=%s" % (
+            _num(p["lift"]), _num(p["x"]), _num(p["y"]))
+        if p.get("lower", "by_lift") == "to_bottom":
+            line += " BOTTOM=1"
+        if p.get("where", "position") == "purge_box":
+            line += " BOX=1"
+        return [line]
     if t == "heaters_off":
         return {"both": ["M104 S0", "M140 S0"], "nozzle": ["M104 S0"],
                 "bed": ["M140 S0"]}[p["which"]]
@@ -456,7 +463,8 @@ def end_block_lines(b):
 def end_macro(name, seq):
     lines = ["M400"]
     for i, b in enumerate(seq["blocks"]):
-        lines.append(mark_line(END_BASE + i, b))
+        way = park_end_way(b["params"]) if b["type"] == "park_end" else 0
+        lines.append(mark_line(END_BASE + i, b, " W=%d" % way if way else ""))
         lines += end_block_lines(b)
     lines.append("_KILN_SEQ_MARK B=%d C=0" % END_DONE)
     lines.append("_KILN_START_DONE RESET=1")
@@ -569,19 +577,43 @@ gcode:
 
 # Print end park (ad5x.cfg's _PARK_END with LIFT=, X=, Y=): retract 2 mm,
 # the bed LIFT mm down but never past the bottom switch, head to X, Y.
+# BOTTOM=1: the bed down to the bottom switch instead (not G28 Z: still
+# homed, and homing makes moves of its own). 1 mm short of it in the
+# toolhead's position, which is what Klipper checks against position_max:
+# the gcode Z is converted with the offset now (Z offset and the mesh's
+# correction here), and the mesh's correction at the park spot can't
+# take the next move past the switch. Never up.
+# BOX=1: then into the purge box as _PURGE_BOX moves (X, Y 220 + dy,
+# slowly to Y 229 + dy: the TRASH_OFFSET spot, _PURGE_BOX_POS); without
+# _PURGE_BOX_POS (not Kiln's macros) X, Y as before, with a line.
 [gcode_macro _KILN_SEQ_PARK_END]
 gcode:
   {% set th = printer.toolhead %}
   {% if 'xyz' in th.homed_axes %}
     {% set zbottom = printer.configfile.settings.stepper_z.position_endstop|float %}
-    {% set z = [th.position.z + params.LIFT|default(10)|float, zbottom]|min %}
+    {% set lift_z = [th.position.z + params.LIFT|default(10)|float, zbottom]|min %}
+    {% set gz = printer.gcode_move.gcode_position.z %}
+    {% set ztop = [zbottom, th.axis_maximum.z]|min - 1 %}
+    {% set bottom_z = [ztop - (th.position.z - gz), gz]|max %}
+    {% set z = bottom_z if params.BOTTOM|default(0)|int else lift_z %}
     G91
     {% if printer.extruder.can_extrude %}
       G1 E-2 F1800
     {% endif %}
     G90
     G1 Z{z} F600
-    G1 X{params.X|default(107.5)|float} Y{params.Y|default(215)|float} F9000
+    {% if params.BOX|default(0)|int and 'gcode_macro _PURGE_BOX_POS' in printer %}
+      {% set box = printer['gcode_macro _PURGE_BOX_POS'] %}
+      G1 X{box.x} F12000
+      G1 Y{220 + box.dy} F12000
+      G1 Y{box.y} F3000
+      M400
+    {% else %}
+      {% if params.BOX|default(0)|int %}
+        RESPOND MSG="Kiln Sequences: no purge box position (_PURGE_BOX_POS) on this system: parked at Park X/Y"
+      {% endif %}
+      G1 X{params.X|default(107.5)|float} Y{params.Y|default(215)|float} F9000
+    {% endif %}
   {% endif %}
 
 # A block starts (learn.py): one entry [B, t, C, A, Z, W] in log, t the

@@ -41,6 +41,13 @@ class Page(unittest.TestCase):
         self.assertIn("Kiln's own print start runs for your prints", out)
         self.assertIn("Reset learned times", out)
         self.assertIn("default", out)
+        # The end park's choices (v0.2.4): summary and hidden fields
+        self.assertIn("Bed 10 mm down, head to X107.5 Y215", out)
+        self.assertIn("Bed down to the bottom switch, head into the purge "
+                      "box", out)
+        self.assertIn("park fields before: Lower the bed, Bed down (mm), "
+                      "Park at, Park X, Park Y", out)
+        self.assertIn("park fields after: Lower the bed, Park at\n", out)
 
     def test_z_mode(self):
         # The start tab names the saved Z mode (KILN_Z_MODE, plugin API

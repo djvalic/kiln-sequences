@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.2.1)
+# Kiln Sequences: design (v0.2.4)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -281,8 +281,56 @@ Start blocks:
 round; rounds auto/1/2/3; at the box auto/purge/prime). Splitting it into
 its steps is a later item.
 
-**End blocks:** Retract/lift/park (lift, X, Y), Heaters off, Part fan
-off, Motors off, Wait, Custom.
+**End blocks:** Retract/lift/park (lower, lift, where, X, Y), Heaters
+off, Part fan off, Motors off, Wait, Custom.
+
+### End park (v0.2.4)
+
+`park_end` runs `_KILN_SEQ_PARK_END` (ad5x.cfg's `_PARK_END` with
+values): retract 2 mm, lower the bed, then move the head. Nothing happens
+when the axes aren't homed. Two choices (asked for on Discord, approved by
+the owner):
+
+- **Lower the bed** (`lower`): `by_lift` (the default) moves the bed
+  `lift` mm down, never past the bottom switch, as before. `to_bottom`
+  moves it to the bottom switch (`stepper_z.position_endstop`, or
+  `position_max` when that is lower) at 10 mm/s, and never up. It stops
+  1 mm short of the switch, measured in the toolhead position (the one
+  Klipper checks against `position_max`): the G-code Z is converted with
+  the offset in use now (the Z offset and the mesh correction at this
+  spot, `toolhead.position.z - gcode_move.gcode_position.z`), and the
+  1 mm leaves room for the mesh correction at the park spot. It isn't
+  `G28 Z`: the axes are still homed at the end of a print, and Kiln's
+  homing makes moves of its own (lift off the switch, X/Y). The block's
+  help says so.
+- **Park at** (`where`): `position` (the default) moves to X/Y.
+  `purge_box` makes the moves of Kiln's `_PURGE_BOX`: X `box.x`, Y
+  `220 + dy` at F12000, then slowly to Y `box.y` (229 + dy) at F3000,
+  then M400. The values come from `_PURGE_BOX_POS` (the TRASH_OFFSET
+  spot), the same variable the start's park and purge blocks read. The
+  plugin's macro does these moves itself, the way `_KILN_SEQ_TO_BOX`
+  stands in for `_PRINT_START_TO_BOX`, so a `_PURGE_BOX` override in
+  local.cfg doesn't change the end. `_PURGE_BOX_POS` is in every Kiln
+  since v1.0, below `requires_os` 1.12. Where it's missing (not Kiln's
+  macros), the park goes to X/Y and prints a console line. It doesn't
+  stop with an error, because that would skip the heaters off after it.
+  X/Y stay in the block for that case; the page hides them while the box
+  is chosen, and hides `lift` while `to_bottom` is chosen (as it hides a
+  Heat block's wait fields with no wait).
+- **Same output as before:** the default way writes the same
+  `_KILN_SEQ_PARK_END LIFT= X= Y=` line and mark as v0.2.3. A park saved
+  before v0.2.4 has no `lower`/`where`; the generator, estimator and page
+  read the missing values as the defaults, so its macro is unchanged
+  byte for byte (`tests/test_generate.py` `EndPark`). The other ways
+  add `BOTTOM=1` and/or `BOX=1`.
+- **Safety:** these choices add no rule. Only their own words are
+  accepted, `lift` and X/Y keep their limits, and the homed check and the
+  bottom-switch cap are in the macro. The end's rule (heaters left on)
+  is unchanged.
+- **Time and learning:** the mark gets `W=` (`learn.park_end_way`:
+  +1 bottom, +2 box; none for the default way). Each way learns under
+  its own key (`park_end|bottom|box` ...), and the default way keeps
+  `park_end`. The default times are in `constants.py` (`PARK_END_*`).
 
 ### Z mode (KILN_Z_MODE, plugin API 1.14)
 
@@ -353,7 +401,7 @@ ignored without a word.
 
 - start: `blocks.kiln_default("start")`, v1.2's `print_start.cfg` in the
   same order, 19 blocks, every variable live;
-- end: ad5x.cfg's `PRINT_END`;
+- end: ad5x.cfg's `PRINT_END` (the park's default way is its `_PARK_END`);
 - colour change: ifs.cfg's T0-T3 with no extra parameters.
 
 ## Live start values
@@ -628,6 +676,12 @@ the slug log on kiln-host and the factory config).
   and push + flush at the flush speed. Rounds are decided by ifs.py's
   colour formula (ported, and tested equal to Kiln's when `KILN_OS` is
   set). It is prime only when the file has a prime tower.
+- **End park:** `PARK_END_TIME` (6 s: retract, 10 mm down, to the back)
+  plus the bed travel above or below 10 mm at the park's 10 mm/s. Bed to
+  the bottom counts from a typical 30 mm print top
+  (`PARK_END_PRINT_TOP`), because the file's height isn't known. The purge
+  box adds 1 s (`PARK_END_BOX_EXTRA`: two moves and the slow 9 mm in). These
+  come from ad5x.cfg's feed rates, not from a log.
 - **Seeded** from the 2026-12-01 slug log: about 1 min heating, 600 s
   soak, 9 points × 3 samples. That log writes Stats once a minute, so the
   times are only good to about a minute.
@@ -648,7 +702,9 @@ the slug log on kiln-host and the factory config).
   - `swap|purge` / `swap|prime`;
   - `probe|adaptive` / `probe|full` / `probe|centre`;
   - `purge_box|30|300`;
-  - `home`, `park_box`, `brush`, `prime_line`, `park_end`, ...
+  - `park_end` (the default way), `park_end|bottom|xy`,
+    `park_end|lift|box`, `park_end|bottom|box` (the mark's `W=`);
+  - `home`, `park_box`, `brush`, `prime_line`, ...
 
   Waits of N seconds, custom blocks and heat blocks without a wait aren't
   learned.
@@ -813,7 +869,8 @@ generated macros use them.
 
 Already public, used as documented: `_PRINT_STATUS [MSG=]`,
 `_PURGE_WIPE`, `_NOZZLE_BRUSH`, `_PRIME_LINE` and its variable `owed`,
-`_PURGE_BOX_POS` (`x`, `y`, `dy`), `IFS_SWAP CHANNEL= [FLUSH=] [ROUNDS=]
+`_PURGE_BOX_POS` (`x`, `y`, `dy`; also read by the end park's purge
+box way, guarded with `in printer`), `IFS_SWAP CHANNEL= [FLUSH=] [ROUNDS=]
 [PURGE=]`, `IFS_MAP_TOOL TOOL= SLOT=`, `BED_SOAK_START BED= FROM=
 SECONDS= PER_DEGREE= MAX= MODE= POINTS=`, `BED_SOAK_WAIT`, `NOZZLE_GUARD
 ARM=1`, `WEIGHT_TARE`, `printer.ifs` (`tool_map`, `channel`,

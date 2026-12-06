@@ -560,6 +560,178 @@ class Shape(unittest.TestCase):
             "_KILN_START_DONE RESET=1"])
 
 
+# An end as v0.2.3 and before saved it (no lower/where) and its
+# _KILN_SEQ_END_DEFAULT exactly as v0.2.3 wrote it
+OLD_END = {"kind": "end", "settings": {}, "blocks": [
+    {"type": "park_end", "when": "always",
+     "params": {"lift": 15.0, "x": 100.0, "y": 200.0}},
+    {"type": "heaters_off", "when": "always", "params": {"which": "both"}}]}
+OLD_END_MACRO = """[gcode_macro _KILN_SEQ_END_DEFAULT]
+gcode:
+  M400
+  _KILN_SEQ_MARK B=100 C=20
+  _KILN_SEQ_PARK_END LIFT=15 X=100 Y=200
+  _KILN_SEQ_MARK B=101 C=21
+  M104 S0
+  M140 S0
+  _KILN_SEQ_MARK B=199 C=0
+  _KILN_START_DONE RESET=1
+"""
+
+
+def end_store(**way):
+    d = store.empty()
+    seq = blocks.kiln_default("end")
+    seq["blocks"][0]["params"].update(way)
+    d["default"]["end"] = blocks.normalize(seq, "end")
+    return d
+
+
+def park_state(z=50.0, offset=0.0, box=True, homed="xyz", dx=0.0, dy=0.0):
+    """printer.* for _KILN_SEQ_PARK_END: the toolhead at Z z (toolhead
+    position, what Klipper checks against position_max) with a gcode Z
+    offset (the gcode Z is z - offset), the purge box moved by dx/dy."""
+    pr = kseq.printer_state()
+    pr["toolhead"] = {"homed_axes": homed,
+                      "position": {"x": 120.0, "y": 80.0, "z": z, "e": 0.0},
+                      "axis_maximum": {"x": 225.0, "y": 232.0, "z": 220.0}}
+    pr["gcode_move"] = {"gcode_position": {"x": 120.0, "y": 80.0,
+                                           "z": z - offset, "e": 0.0},
+                        "homing_origin": {"x": 0.0, "y": 0.0, "z": offset}}
+    pr["extruder"]["can_extrude"] = True
+    if box:
+        pr["gcode_macro _PURGE_BOX_POS"] = {
+            "x": 52.5 + dx, "y": 229.0 + dy, "dx": dx, "dy": dy}
+    else:
+        del pr["gcode_macro _PURGE_BOX_POS"]
+    return pr
+
+
+class EndPark(unittest.TestCase):
+    """The end park's choices (v0.2.4): where (position / purge box) and
+    how far the bed goes down (by_lift / to_bottom). The default way
+    writes exactly what it wrote before."""
+
+    def park(self, pr, line):
+        params = dict(kv.split("=", 1) for kv in line.split()[1:])
+        return kseq.render(gen_cp(), "gcode_macro _KILN_SEQ_PARK_END", pr,
+                           params)
+
+    def end_lines(self, d):
+        return kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_END_DEFAULT",
+                           kseq.printer_state())
+
+    def test_old_saved_end_byte_identical(self):
+        d = store.empty()
+        d["default"]["end"] = kseq.deep(OLD_END)
+        text = generate.generate(d)
+        self.assertIn(OLD_END_MACRO, text)
+        # The same sequence saved again (normalized, with the new
+        # defaults) writes the same macro
+        d["default"]["end"] = blocks.normalize(kseq.deep(OLD_END), "end")
+        self.assertIn(OLD_END_MACRO, generate.generate(d))
+        # Kiln's default end too (test_end_matches_print_end)
+        self.assertIn("  _KILN_SEQ_MARK B=100 C=20\n"
+                      "  _KILN_SEQ_PARK_END LIFT=10 X=107.5 Y=215\n",
+                      generate.generate(store.empty()))
+
+    def test_lines_per_way(self):
+        cases = [({}, "LIFT=10 X=107.5 Y=215", "C=20"),
+                 ({"lower": "to_bottom"}, "LIFT=10 X=107.5 Y=215 BOTTOM=1",
+                  "C=20 W=1"),
+                 ({"where": "purge_box"}, "LIFT=10 X=107.5 Y=215 BOX=1",
+                  "C=20 W=2"),
+                 ({"lower": "to_bottom", "where": "purge_box"},
+                  "LIFT=10 X=107.5 Y=215 BOTTOM=1 BOX=1", "C=20 W=3")]
+        for way, args, mark in cases:
+            lines = self.end_lines(end_store(**way))
+            self.assertEqual(lines[1], "_KILN_SEQ_MARK B=100 " + mark, way)
+            self.assertEqual(lines[2], "_KILN_SEQ_PARK_END " + args, way)
+
+    def test_default_way_moves(self):
+        # As before: retract, bed LIFT down (never past the switch), X/Y
+        self.assertEqual(self.park(park_state(z=50.0),
+                                   "P LIFT=10 X=107.5 Y=215"),
+                         ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F600",
+                          "G1 X107.5 Y215.0 F9000"])
+        self.assertEqual(self.park(park_state(z=215.0), "P LIFT=10 X=1 Y=2")[3],
+                         "G1 Z220.0 F600")
+
+    def test_bottom(self):
+        # 1 mm short of the switch in the toolhead's position: gcode Z
+        # 219 with no offset, 218.8 with a +0.2 Z offset (toolhead 219)
+        for offset, gz in ((0.0, "219.0"), (0.2, "218.8"), (-0.1, "219.1")):
+            out = self.park(park_state(z=50.0, offset=offset),
+                            "P LIFT=10 X=107.5 Y=215 BOTTOM=1")
+            self.assertEqual(out, ["G91", "G1 E-2 F1800", "G90",
+                                   "G1 Z%s F600" % gz,
+                                   "G1 X107.5 Y215.0 F9000"], offset)
+            self.assertFalse([x for x in out if x.startswith("G28")])
+        # A lower position_max wins over the switch
+        pr = park_state(z=50.0)
+        pr["toolhead"]["axis_maximum"]["z"] = 200.0
+        self.assertEqual(self.park(pr, "P LIFT=10 X=1 Y=2 BOTTOM=1")[3],
+                         "G1 Z199.0 F600")
+        # Never up: a bed already lower stays where it is
+        self.assertEqual(self.park(park_state(z=219.5),
+                                   "P LIFT=10 X=1 Y=2 BOTTOM=1")[3],
+                         "G1 Z219.5 F600")
+
+    def test_purge_box(self):
+        # After the lift, Kiln's _PURGE_BOX moves to the TRASH_OFFSET spot
+        out = self.park(park_state(z=50.0, dx=-3.0, dy=-2.0),
+                        "P LIFT=10 X=107.5 Y=215 BOX=1")
+        self.assertEqual(out, ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F600",
+                               "G1 X49.5 F12000", "G1 Y218.0 F12000",
+                               "G1 Y227.0 F3000", "M400"])
+        both = self.park(park_state(z=50.0),
+                         "P LIFT=10 X=107.5 Y=215 BOTTOM=1 BOX=1")
+        self.assertEqual(both[3:], ["G1 Z219.0 F600", "G1 X52.5 F12000",
+                                    "G1 Y220.0 F12000", "G1 Y229.0 F3000",
+                                    "M400"])
+
+    def test_purge_box_matches_kiln(self):
+        """The box moves are ad5x.cfg's _PURGE_BOX (Kiln OS v1.2) for the
+        same TRASH_OFFSET, when a Kiln tree is given."""
+        tree = os.environ.get("KILN_OS")
+        if not tree:
+            self.skipTest("KILN_OS not set")
+        with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
+            kiln = kseq.read_cfg(f.read())
+        pr = park_state(z=50.0, dx=4.0, dy=-6.0)
+        want = kseq.render(kiln, "gcode_macro _PURGE_BOX", pr)
+        got = self.park(pr, "P LIFT=10 X=107.5 Y=215 BOX=1")
+        self.assertEqual([x for x in want if x != "G90"], got[4:])
+
+    def test_purge_box_without_kiln_macros(self):
+        # Not Kiln's macros (no _PURGE_BOX_POS): Park X/Y, with a line,
+        # and no error that would skip the heaters off after it
+        out = self.park(park_state(z=50.0, box=False),
+                        "P LIFT=10 X=100 Y=200 BOX=1")
+        self.assertTrue(out[4].startswith("RESPOND MSG="), out)
+        self.assertEqual(out[5], "G1 X100.0 Y200.0 F9000")
+
+    def test_not_homed_nothing(self):
+        for line in ("P LIFT=10 X=1 Y=2", "P LIFT=10 X=1 Y=2 BOTTOM=1 BOX=1"):
+            self.assertEqual(self.park(park_state(homed="xy"), line), [])
+
+    def test_marks_learn_per_way(self):
+        from kiln_sequences_lib import learn
+        keys = {}
+        for way in ({}, {"lower": "to_bottom"}, {"where": "purge_box"},
+                    {"lower": "to_bottom", "where": "purge_box"}):
+            b = blocks.normalize({"kind": "end", "blocks": [
+                blocks.block("park_end", **way)]}, "end")["blocks"][0]
+            w = learn.park_end_way(b["params"])
+            keys[learn.key_for(learn.CODES["park_end"], w=w)] = way
+        self.assertEqual(sorted(keys), [
+            "park_end", "park_end|bottom|box", "park_end|bottom|xy",
+            "park_end|lift|box"])
+        # A block saved before v0.2.4 is the default way
+        self.assertEqual(learn.park_end_way(OLD_END["blocks"][0]["params"]),
+                         0)
+
+
 def data_with_file(name, size, fp="abc", swap=None):
     d = store.empty()
     seq = blocks.kiln_default("start")

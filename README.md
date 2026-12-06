@@ -21,7 +21,9 @@ per sequence.
   a Bed mesh block with its own area (print area, whole bed) always
   meshes. The start tab shows the mode in use.
 - **Colour change:** the flush, purge rounds and purge/prime of every T0-T3.
-- **End:** park, heaters off, fan off, motors off, wait, custom.
+- **End:** park, heaters off, fan off, motors off, wait, custom. The park
+  goes to an X/Y spot or into the purge box, and lowers the bed by a set
+  amount or all the way to the bottom switch.
 - **IFS lane:** what's in the nozzle, which slot each of the file's tools
   loads, and a warning when the slot holds another colour or material
   than the file wants. "Map T0 to slot 3" fixes the tool map for the next

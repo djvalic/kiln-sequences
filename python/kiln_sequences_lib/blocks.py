@@ -228,10 +228,27 @@ CATALOG = {
     # Print end
     "park_end": {
         "title": "Retract, lift and park", "kinds": ["end"], "moves": True,
-        "status": "", "help": "Retract 2 mm, bed 10 mm down (never past the bottom), head to the back",
+        "status": "",
+        "help": "Retract 2 mm, lower the bed (never past the bottom switch), "
+                "then the head to its park spot",
         "params": {
+            "lower": {"type": "choice", "choices": ["by_lift", "to_bottom"],
+                      "default": "by_lift", "label": "Lower the bed",
+                      "help": "to bottom: the bed goes all the way down "
+                              "at 10 mm/s and stops 1 mm short of the "
+                              "bottom Z switch (stepper_z position_endstop), "
+                              "with room left for your Z offset and the bed "
+                              "mesh. It isn't G28 Z: the printer is still "
+                              "homed at the end of a print, and homing "
+                              "would make moves of its own"},
             "lift": {"type": "float", "default": 10.0, "min": 0.0,
                      "max": 50.0, "label": "Bed down (mm)"},
+            "where": {"type": "choice", "choices": ["position", "purge_box"],
+                      "default": "position", "label": "Park at",
+                      "help": "purge box: into Kiln's purge box at the back "
+                              "(the spot TRASH_OFFSET set), as Kiln's "
+                              "_PURGE_BOX moves; Park X/Y are used only on a "
+                              "system without Kiln's purge box macros"},
             "x": {"type": "float", "default": 107.5, "min": 0.0,
                   "max": 220.0, "label": "Park X"},
             "y": {"type": "float", "default": 215.0, "min": 0.0,

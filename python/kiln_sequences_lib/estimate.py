@@ -30,7 +30,7 @@ import math
 from . import constants as C
 from .blocks import CATALOG, SETTINGS
 from .ifslane import flush_volume
-from .learn import CODES, block_code, key_for
+from .learn import CODES, block_code, key_for, park_end_way
 
 WAIT_CODE = {"none": 0, "reach": 1, "settle": 2, "cool": 3}
 
@@ -356,20 +356,35 @@ def estimate_start(seq, ctx):
                                     C.DEFAULT_DENSITY)}
 
 
+def park_end_time(p):
+    """Retract, lower the bed, park (constants.py PARK_END_*): the bed's
+    travel at the park's 10 mm/s over the 10 mm PARK_END_TIME has in it."""
+    if p.get("lower", "by_lift") == "to_bottom":
+        down = C.HOME_Z - 1. - C.PARK_END_PRINT_TOP
+    else:
+        down = float(p.get("lift", C.PARK_END_LIFT))
+    t = C.PARK_END_TIME + (down - C.PARK_END_LIFT) / C.PARK_END_Z_SPEED
+    if p.get("where", "position") == "purge_box":
+        t += C.PARK_END_BOX_EXTRA
+    return t
+
+
 def estimate_end(seq, ctx=None):
     rows = []
     total = 0.
     for i, b in enumerate(seq["blocks"]):
         t = 0.
+        way = 0
         if b["type"] == "park_end":
-            t = C.PARK_END_TIME
+            t = park_end_time(b["params"])
+            way = park_end_way(b["params"])
         elif b["type"] == "dwell":
             t = float(b["params"]["seconds"])
         row = {"block": i, "type": b["type"], "runs": True,
                "time": t, "filament": 0., "note": "",
                "estimate": b["type"] != "custom"}
         if b["type"] not in ("dwell", "custom"):
-            secs, n = learned_for(ctx or {}, block_code(b))
+            secs, n = learned_for(ctx or {}, block_code(b), w=way)
             row["samples"] = n
             row["source"] = "default" if secs is None else "learned"
             if secs is not None:

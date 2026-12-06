@@ -105,6 +105,28 @@ function shot(label) {
   const rules = local.map(i => i.rule);
   if (rules.indexOf('home_first') < 0) { console.error('home_first not flagged'); errors++; }
   console.log('local rules after the edit: ' + Array.from(new Set(rules)).join(', '));
+  // The end park's choices (v0.2.4), picked in its form: the summary names
+  // them, and the form hides the bed travel and Park X/Y they make unused
+  tabButtons[2].onclick(); await sleep(300);
+  const find = pred => { let hit = null; byId.panel.walk(n => { if (!hit && pred(n)) hit = n; }); return hit; };
+  const head = find(n => n.className === 'bhead' && n.textContent.indexOf('Retract, lift and park') >= 0);
+  if (!head) { console.error('no park block on the end tab'); errors++; }
+  else {
+    head.fire('click');
+    const pick = (label, value) => {
+      const l = find(n => n.className === 'fl' && n.children[0] && n.children[0].textContent === label);
+      if (!l) { console.error('no field ' + label); errors++; return; }
+      l.children[1].value = value; l.children[1].fire('change');
+    };
+    const labels = () => { const out = []; byId.panel.walk(n => { if (n.className === 'fl') out.push(n.children[0].textContent); }); return out; };
+    const before = labels();
+    pick('Lower the bed', 'to_bottom');
+    pick('Park at', 'purge_box');
+    const after = labels();
+    shot('end park ways');
+    console.log('park fields before: ' + before.join(', '));
+    console.log('park fields after: ' + after.join(', '));
+  }
   console.log(errors ? 'FAILED' : 'PAGE OK');
   process.exit(errors ? 1 : 0);
 })();

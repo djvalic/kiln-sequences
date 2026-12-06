@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.4
+
+- **End park: into the purge box, bed all the way down.** Two new
+  settings on "Retract, lift and park" (asked for on Discord):
+  - **Park at:** "position" (X/Y, as before) or "purge box". The purge
+    box option makes the moves of Kiln's `_PURGE_BOX` after the bed has
+    been lowered: to the box's X, then Y 220, then slowly into the box at
+    Y 229, all with the purge box offset you set with `TRASH_OFFSET`
+    (`_PURGE_BOX_POS`). Park X/Y are hidden while the box is chosen. They
+    are used only on a system without Kiln's purge box macros, and then
+    the console says so.
+  - **Lower the bed:** "by lift" (the set mm, as before) or "to bottom":
+    the bed goes down to the bottom Z switch at 10 mm/s and stops 1 mm
+    short of it, allowing for your Z offset and the bed mesh, so the
+    park move can't run past the axis limit. It doesn't use `G28 Z`: the
+    printer is still homed at the end of a print, and homing would make
+    extra moves of its own.
+  - The order stays: retract, lower the bed, then move the head.
+  - Saved sequences don't change. An end saved before 0.2.4 writes the
+    same macro, byte for byte.
+- **Time estimate:** the park now counts the bed travel (lift, or to the
+  bottom from a typical 30 mm print top) and the move into the box.
+  Each way learns its own time, so a park to the bottom doesn't spoil the
+  learned time of the 10 mm park.
+- Tests: generated lines and moves for every way (Z offset, a lower
+  `position_max`, a bed already lower, a moved purge box, no
+  `_PURGE_BOX_POS`, not homed), the box moves against Kiln's own
+  `_PURGE_BOX` (`KILN_OS=`), an old saved end byte for byte, the values
+  refused, the end rules in Python and on the page, and the estimates and
+  learned keys.
+
 ## 0.2.3
 
 - **The print start follows Kiln's Z mode.** Kiln OS v1.2.0-rc5 (plugin

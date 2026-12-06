@@ -95,6 +95,14 @@ def cases():
         blocks.block("park_end"), blocks.block("heaters_off", which="bed"),
         blocks.block("custom", gcode="M117 bye")]}, "end")
     out.append((end, None))
+    for way in ({"lower": "to_bottom"}, {"where": "purge_box"},
+                {"lower": "to_bottom", "where": "purge_box"}):
+        out.append((blocks.normalize({"kind": "end", "blocks": [
+            blocks.block("park_end", **way), blocks.block("fan_off")]},
+            "end"), None))
+        out.append((blocks.normalize({"kind": "end", "blocks": [
+            blocks.block("park_end", **way), blocks.block("heaters_off")]},
+            "end"), None))
     return [c if len(c) == 3 else (c[0], c[1], None) for c in out]
 
 

@@ -370,7 +370,11 @@
           zMode().probe) + ' (' + zModeText() + ')';
       case 'dwell': return p.seconds + ' s';
       case 'custom': return (p.gcode || '').split('\n').length + ' line(s)';
-      case 'park_end': return 'Bed ' + p.lift + ' mm down, head to X' + p.x + ' Y' + p.y;
+      case 'park_end':
+        // lower/where: missing in an end saved before v0.2.4 (the defaults)
+        return (p.lower === 'to_bottom' ? 'Bed down to the bottom switch' :
+          'Bed ' + p.lift + ' mm down') + ', head ' +
+          (p.where === 'purge_box' ? 'into the purge box' : 'to X' + p.x + ' Y' + p.y);
       case 'heaters_off': return {both: 'Nozzle and bed', nozzle: 'Nozzle', bed: 'Bed'}[p.which];
       case 'ifs_swap':
         return 'Flush ' + (p.flush === 'auto' ? 'auto' : p.flush + ' mm') + ', rounds ' +
@@ -465,9 +469,12 @@
       var spec = cat.params[k];
       if (b.type === 'heat' && (k === 'wait_temp' || k === 'fan') &&
           b.params.wait === 'none') return;
+      if (b.type === 'park_end' && ((k === 'lift' && b.params.lower === 'to_bottom') ||
+          ((k === 'x' || k === 'y') && b.params.where === 'purge_box'))) return;
       f.appendChild(el('label', {class: 'fl'}, [
         el('span', {text: spec.label || k}),
-        field(spec, b.params[k], function (v) {
+        // a setting added after the sequence was saved shows its default
+        field(spec, k in b.params ? b.params[k] : spec['default'], function (v) {
           b.params[k] = v;
           if (kind === 'start' && liveName(b, k)) unlive(S.work.start, liveName(b, k));
           changed(kind);

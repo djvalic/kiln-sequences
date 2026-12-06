@@ -82,6 +82,15 @@ SWAP_ROUNDS_THRESHOLD = 400  # purge_volume_threshold: 2 rounds above it
 
 # --- Print end -----------------------------------------------------------
 PARK_END_TIME = 6.0          # retract, 10 mm down, to the back
+PARK_END_LIFT = 10.0         # the bed travel PARK_END_TIME includes
+PARK_END_Z_SPEED = 10.0      # mm/s, the park's bed move (F600)
+# Bed to the bottom (park_end lower: to_bottom): the print's top isn't
+# known, so a typical one; from it to 1 mm short of the bottom switch
+# (HOME_Z): about 189 mm at 10 mm/s, some 19 s instead of 1
+PARK_END_PRINT_TOP = 30.0
+PARK_END_BOX_EXTRA = 1.0     # into the purge box: X, Y 220 + dy, then 9 mm
+                             # at 50 mm/s (F3000) and an M400 (ad5x.cfg
+                             # _PURGE_BOX), instead of one move
 
 # --- Material ------------------------------------------------------------
 # Lowest nozzle temperature at which a material may be pushed through the

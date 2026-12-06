@@ -295,6 +295,32 @@ class Values(unittest.TestCase):
             blocks.normalize({"kind": "swap", "blocks": [
                 block("ifs_swap"), block("ifs_swap")]}, "swap")
 
+    def test_park_end_ways(self):
+        """The park's two choices (v0.2.4): only their own words, and they
+        change nothing the end's rules look at (heaters on is still
+        warned, a full end passes); lift and X/Y keep their limits."""
+        for bad in ({"lower": "g28"}, {"lower": True}, {"where": "box"},
+                    {"where": "purge box"}, {"lower": "to_bottom", "lift": 80},
+                    {"where": "purge_box", "x": 300}):
+            self.bad(block("park_end", **bad), kind="end")
+        for way in ({"lower": "to_bottom"}, {"where": "purge_box"},
+                    {"lower": "to_bottom", "where": "purge_box"}):
+            full = blocks.normalize({"kind": "end", "blocks": [
+                block("park_end", **way), block("heaters_off"),
+                block("fan_off"), block("motors_off")]}, "end")
+            self.assertEqual(safety.check(full), [], way)
+            e = blocks.normalize({"kind": "end", "blocks": [
+                block("park_end", **way)]}, "end")
+            self.assertEqual(rules(e, level="warning"), {"heaters_on"}, way)
+            self.assertEqual(rules(e), set())
+        # A park block saved before v0.2.4 reads with the defaults
+        old = blocks.normalize({"kind": "end", "blocks": [{
+            "type": "park_end", "params": {"lift": 15, "x": 100, "y": 200}}]},
+            "end")
+        self.assertEqual(old["blocks"][0]["params"], {
+            "lower": "by_lift", "lift": 15.0, "where": "position",
+            "x": 100.0, "y": 200.0})
+
     def test_end_heaters_on(self):
         e = blocks.normalize({"kind": "end", "blocks": [
             block("park_end"), block("heaters_off", which="bed")]}, "end")
