@@ -81,12 +81,15 @@ SWAP_PRIME = 40.0            # a swap that only primes (slicer purges)
 SWAP_ROUNDS_THRESHOLD = 400  # purge_volume_threshold: 2 rounds above it
 
 # --- Print end -----------------------------------------------------------
-PARK_END_TIME = 6.0          # retract, 10 mm down, to the back
+PARK_END_TIME = 5.5          # retract, 10 mm down, to the back (0.5 s
+                             # less since v0.2.5: the bed at 20 mm/s)
 PARK_END_LIFT = 10.0         # the bed travel PARK_END_TIME includes
-PARK_END_Z_SPEED = 10.0      # mm/s, the park's bed move (F600)
+PARK_END_Z_SPEED = 20.0      # mm/s, the park's bed move (F1200: stepper_z
+                             # homing_speed; max_z_accel 500 reaches it in
+                             # 0.4 mm, so no ramp is counted)
 # Bed to the bottom (park_end lower: to_bottom): the print's top isn't
 # known, so a typical one; from it to 1 mm short of the bottom switch
-# (HOME_Z): about 189 mm at 10 mm/s, some 19 s instead of 1
+# (HOME_Z): about 189 mm at 20 mm/s, some 9.5 s instead of 0.5
 PARK_END_PRINT_TOP = 30.0
 PARK_END_BOX_EXTRA = 1.0     # into the purge box: X, Y 220 + dy, then 9 mm
                              # at 50 mm/s (F3000) and an M400 (ad5x.cfg

@@ -652,10 +652,10 @@ class EndPark(unittest.TestCase):
         # As before: retract, bed LIFT down (never past the switch), X/Y
         self.assertEqual(self.park(park_state(z=50.0),
                                    "P LIFT=10 X=107.5 Y=215"),
-                         ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F600",
+                         ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F1200",
                           "G1 X107.5 Y215.0 F9000"])
         self.assertEqual(self.park(park_state(z=215.0), "P LIFT=10 X=1 Y=2")[3],
-                         "G1 Z220.0 F600")
+                         "G1 Z220.0 F1200")
 
     def test_bottom(self):
         # 1 mm short of the switch in the toolhead's position: gcode Z
@@ -664,29 +664,29 @@ class EndPark(unittest.TestCase):
             out = self.park(park_state(z=50.0, offset=offset),
                             "P LIFT=10 X=107.5 Y=215 BOTTOM=1")
             self.assertEqual(out, ["G91", "G1 E-2 F1800", "G90",
-                                   "G1 Z%s F600" % gz,
+                                   "G1 Z%s F1200" % gz,
                                    "G1 X107.5 Y215.0 F9000"], offset)
             self.assertFalse([x for x in out if x.startswith("G28")])
         # A lower position_max wins over the switch
         pr = park_state(z=50.0)
         pr["toolhead"]["axis_maximum"]["z"] = 200.0
         self.assertEqual(self.park(pr, "P LIFT=10 X=1 Y=2 BOTTOM=1")[3],
-                         "G1 Z199.0 F600")
+                         "G1 Z199.0 F1200")
         # Never up: a bed already lower stays where it is
         self.assertEqual(self.park(park_state(z=219.5),
                                    "P LIFT=10 X=1 Y=2 BOTTOM=1")[3],
-                         "G1 Z219.5 F600")
+                         "G1 Z219.5 F1200")
 
     def test_purge_box(self):
         # After the lift, Kiln's _PURGE_BOX moves to the TRASH_OFFSET spot
         out = self.park(park_state(z=50.0, dx=-3.0, dy=-2.0),
                         "P LIFT=10 X=107.5 Y=215 BOX=1")
-        self.assertEqual(out, ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F600",
+        self.assertEqual(out, ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F1200",
                                "G1 X49.5 F12000", "G1 Y218.0 F12000",
                                "G1 Y227.0 F3000", "M400"])
         both = self.park(park_state(z=50.0),
                          "P LIFT=10 X=107.5 Y=215 BOTTOM=1 BOX=1")
-        self.assertEqual(both[3:], ["G1 Z219.0 F600", "G1 X52.5 F12000",
+        self.assertEqual(both[3:], ["G1 Z219.0 F1200", "G1 X52.5 F12000",
                                     "G1 Y220.0 F12000", "G1 Y229.0 F3000",
                                     "M400"])
 
@@ -702,6 +702,82 @@ class EndPark(unittest.TestCase):
         want = kseq.render(kiln, "gcode_macro _PURGE_BOX", pr)
         got = self.park(pr, "P LIFT=10 X=107.5 Y=215 BOX=1")
         self.assertEqual([x for x in want if x != "G90"], got[4:])
+
+    def in_box(self, pr, y):
+        pr["toolhead"]["position"].update(x=pr["gcode_macro _PURGE_BOX_POS"]["x"], y=y)
+        pr["gcode_move"]["gcode_position"].update(
+            x=pr["gcode_macro _PURGE_BOX_POS"]["x"], y=y)
+        return pr
+
+    @staticmethod
+    def x_inside_box(out, start_y, box_out):
+        """The first G1 with X while the head's Y (from start_y and the
+        G1 Y moves) is past box_out, or None."""
+        y = start_y
+        for line in out:
+            w = dict((a[0], a[1:]) for a in line.split()[1:]
+                     if line.startswith("G1 "))
+            if "X" in w and y > box_out:
+                return line
+            if "Y" in w:
+                y = float(w["Y"])
+        return None
+
+    def test_out_of_box_along_y_first(self):
+        """A head in the purge box (a cancel during the print start)
+        leaves it straight along Y before any X move (Discord report #7,
+        as Kiln's _PARK_END), every way, with the box moved too."""
+        for dy in (0.0, -2.0, 1.5):
+            for args in ("BOTTOM=0 BOX=0", "BOTTOM=1 BOX=0",
+                         "BOTTOM=0 BOX=1", "BOTTOM=1 BOX=1"):
+                pr = self.in_box(park_state(z=5.0, dx=-3.0, dy=dy),
+                                 229.0 + dy)
+                out = self.park(pr, "P LIFT=10 X=107.5 Y=215 " + args)
+                self.assertEqual(out[4], "G1 Y%s F3000" % (220.0 + dy),
+                                 (dy, args))
+                self.assertIsNone(self.x_inside_box(out, 229.0 + dy,
+                                                    220.0 + dy), (dy, args))
+        # Right at the box front (Y 220 + dy) or outside it: no extra move
+        for y in (220.0, 80.0):
+            pr = park_state(z=50.0)
+            pr["toolhead"]["position"]["y"] = y
+            out = self.park(pr, "P LIFT=10 X=107.5 Y=215")
+            self.assertEqual(out[4:], ["G1 X107.5 Y215.0 F9000"], y)
+        # Without _PURGE_BOX_POS (not Kiln's macros) nothing to leave
+        pr = park_state(z=50.0, box=False)
+        pr["toolhead"]["position"]["y"] = 229.0
+        self.assertEqual(self.park(pr, "P LIFT=10 X=107.5 Y=215")[4:],
+                         ["G1 X107.5 Y215.0 F9000"])
+
+    def test_default_way_matches_kiln_park_end(self):
+        """The default way's moves are ad5x.cfg's _PARK_END (Kiln OS
+        v1.2.2: bed at F1200, out of the box along Y first), in and out of
+        the box, when a Kiln tree is given (KILN_OS=)."""
+        tree = os.environ.get("KILN_OS")
+        if not tree:
+            self.skipTest("KILN_OS not set")
+        with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
+            kiln = kseq.read_cfg(f.read())
+
+        def norm(lines):
+            out = []
+            for line in lines:
+                if line.startswith("G1 "):
+                    line = " ".join(a[0] + ("%g" % float(a[1:])
+                                            if a[0] in "XYZE" else a[1:])
+                                    for a in line.split()[1:])
+                out.append(line)
+            return out
+        for in_box in (False, True):
+            pr = park_state(z=50.0, dy=-2.0)
+            pr.pop("bed_mesh", None)
+            if in_box:
+                self.in_box(pr, 227.0)
+            # gcode_move.position: the toolhead's, offset included
+            pr["gcode_move"]["position"] = dict(pr["toolhead"]["position"])
+            want = kseq.render(kiln, "gcode_macro _PARK_END", pr)
+            got = self.park(pr, "P LIFT=10 X=107.5 Y=215")
+            self.assertEqual(norm(got), norm(want), in_box)
 
     def test_purge_box_without_kiln_macros(self):
         # Not Kiln's macros (no _PURGE_BOX_POS): Park X/Y, with a line,

@@ -294,7 +294,7 @@ the owner):
 - **Lower the bed** (`lower`): `by_lift` (the default) moves the bed
   `lift` mm down, never past the bottom switch, as before. `to_bottom`
   moves it to the bottom switch (`stepper_z.position_endstop`, or
-  `position_max` when that is lower) at 10 mm/s, and never up. It stops
+  `position_max` when that is lower), and never up. It stops
   1 mm short of the switch, measured in the toolhead position (the one
   Klipper checks against `position_max`): the G-code Z is converted with
   the offset in use now (the Z offset and the mesh correction at this
@@ -303,6 +303,19 @@ the owner):
   `G28 Z`: the axes are still homed at the end of a print, and Kiln's
   homing makes moves of its own (lift off the switch, X/Y). The block's
   help says so.
+- **Bed speed** (v0.2.5): both ways lower the bed at 20 mm/s (F1200),
+  stepper_z's `homing_speed`, as Kiln's `_PARK_END` does from v1.2.2
+  (Discord idea #8). Before v0.2.5 it was 10 mm/s (F600). The bed moves
+  away from the nozzle, so the faster move adds no risk.
+- **Out of the purge box first** (v0.2.5, Discord report #7): when the
+  head is in the purge box (toolhead Y past `220 + _PURGE_BOX_POS.dy`, as
+  after a cancel during the print start), the macro first moves
+  `G1 Y{220 + dy} F3000`, before any X move, as Kiln's `_PARK_END` and
+  `KILN_PARK` do. Both ways need it: the X/Y park is one diagonal move,
+  and the purge box way moves X first. Without `_PURGE_BOX_POS` there is
+  no box to leave and no extra move. `tests/test_generate.py`
+  `EndPark.test_out_of_box_along_y_first` walks the moves and fails on
+  any X move while Y is past the box front.
 - **Park at** (`where`): `position` (the default) moves to X/Y.
   `purge_box` makes the moves of Kiln's `_PURGE_BOX`: X `box.x`, Y
   `220 + dy` at F12000, then slowly to Y `box.y` (229 + dy) at F3000,
@@ -676,9 +689,10 @@ the slug log on kiln-host and the factory config).
   and push + flush at the flush speed. Rounds are decided by ifs.py's
   colour formula (ported, and tested equal to Kiln's when `KILN_OS` is
   set). It is prime only when the file has a prime tower.
-- **End park:** `PARK_END_TIME` (6 s: retract, 10 mm down, to the back)
-  plus the bed travel above or below 10 mm at the park's 10 mm/s. Bed to
-  the bottom counts from a typical 30 mm print top
+- **End park:** `PARK_END_TIME` (5.5 s: retract, 10 mm down, to the back;
+  6 s before v0.2.5) plus the bed travel above or below 10 mm at the
+  park's 20 mm/s (`PARK_END_Z_SPEED`, F1200 since v0.2.5). Bed to the
+  bottom counts from a typical 30 mm print top
   (`PARK_END_PRINT_TOP`), because the file's height isn't known. The purge
   box adds 1 s (`PARK_END_BOX_EXTRA`: two moves and the slow 9 mm in). These
   come from ad5x.cfg's feed rates, not from a log.

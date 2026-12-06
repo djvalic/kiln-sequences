@@ -230,12 +230,15 @@ class InTheEstimate(unittest.TestCase):
         self.assertAlmostEqual(t["bottom"], C.PARK_END_TIME + (
             C.HOME_Z - 1 - C.PARK_END_PRINT_TOP - C.PARK_END_LIFT) /
             C.PARK_END_Z_SPEED)
-        self.assertGreater(t["bottom"], t["lift"] + 10)
+        self.assertGreater(t["bottom"], t["lift"] + 8)
         self.assertEqual(t["box"], C.PARK_END_TIME + C.PARK_END_BOX_EXTRA)
         self.assertAlmostEqual(t["both"], t["bottom"] + C.PARK_END_BOX_EXTRA)
-        # 30 mm down instead of 10: 2 s more at 10 mm/s
+        # 30 mm down instead of 10: 1 s more at 20 mm/s (F1200, v0.2.5)
         self.assertAlmostEqual(estimate.estimate_end(end(lift=30))["time"],
-                               C.PARK_END_TIME + 2)
+                               C.PARK_END_TIME + 1)
+        self.assertEqual(C.PARK_END_Z_SPEED, 20.0)
+        # To the bottom: about 189 mm at 20 mm/s, some 9.5 s
+        self.assertAlmostEqual(t["bottom"] - t["lift"], 179 / 20.)
         # A park saved before v0.2.4 (no lower/where): the default way
         old = {"kind": "end", "blocks": [{"type": "park_end", "when": "always",
                "params": {"lift": 10.0, "x": 107.5, "y": 215.0}}]}

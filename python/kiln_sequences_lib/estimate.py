@@ -358,7 +358,7 @@ def estimate_start(seq, ctx):
 
 def park_end_time(p):
     """Retract, lower the bed, park (constants.py PARK_END_*): the bed's
-    travel at the park's 10 mm/s over the 10 mm PARK_END_TIME has in it."""
+    travel at the park's 20 mm/s over the 10 mm PARK_END_TIME has in it."""
     if p.get("lower", "by_lift") == "to_bottom":
         down = C.HOME_Z - 1. - C.PARK_END_PRINT_TOP
     else:

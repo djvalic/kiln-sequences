@@ -582,7 +582,13 @@ gcode:
 # toolhead's position, which is what Klipper checks against position_max:
 # the gcode Z is converted with the offset now (Z offset and the mesh's
 # correction here), and the mesh's correction at the park spot can't
-# take the next move past the switch. Never up.
+# take the next move past the switch. Never up. The bed goes down at
+# 20 mm/s (F1200), Z homing's speed, both ways: it moves away from the
+# nozzle (Discord idea #8; Kiln's _PARK_END from v1.2.2).
+# A head in the purge box (Y past 220 + dy: a cancel during the print
+# start) leaves it straight along Y first, as Kiln's _PARK_END and
+# KILN_PARK do: an X move inside the box sweeps it sideways into the
+# waste chute lever (Discord report #7).
 # BOX=1: then into the purge box as _PURGE_BOX moves (X, Y 220 + dy,
 # slowly to Y 229 + dy: the TRASH_OFFSET spot, _PURGE_BOX_POS); without
 # _PURGE_BOX_POS (not Kiln's macros) X, Y as before, with a line.
@@ -601,7 +607,10 @@ gcode:
       G1 E-2 F1800
     {% endif %}
     G90
-    G1 Z{z} F600
+    G1 Z{z} F1200
+    {% if 'gcode_macro _PURGE_BOX_POS' in printer and th.position.y > 220 + printer['gcode_macro _PURGE_BOX_POS'].dy %}
+      G1 Y{220 + printer['gcode_macro _PURGE_BOX_POS'].dy} F3000
+    {% endif %}
     {% if params.BOX|default(0)|int and 'gcode_macro _PURGE_BOX_POS' in printer %}
       {% set box = printer['gcode_macro _PURGE_BOX_POS'] %}
       G1 X{box.x} F12000

@@ -235,7 +235,7 @@ CATALOG = {
             "lower": {"type": "choice", "choices": ["by_lift", "to_bottom"],
                       "default": "by_lift", "label": "Lower the bed",
                       "help": "to bottom: the bed goes all the way down "
-                              "at 10 mm/s and stops 1 mm short of the "
+                              "at 20 mm/s, as fast as Z homing, and stops 1 mm short of the "
                               "bottom Z switch (stepper_z position_endstop), "
                               "with room left for your Z offset and the bed "
                               "mesh. It isn't G28 Z: the printer is still "

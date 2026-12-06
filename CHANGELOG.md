@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.5
+
+- **The bed lowers at 20 mm/s at the end of a print** (Discord idea #8),
+  the speed Z homing uses, instead of 10 mm/s. This is for both "Lower the
+  bed" choices: "to bottom" now takes about 9.5 s from a 30 mm print top
+  instead of 19 s, and "by lift" keeps matching Kiln's own `_PARK_END`,
+  which moves to 20 mm/s in Kiln OS v1.2.2. The bed moves away from the
+  nozzle, and the stop 1 mm short of the bottom switch is unchanged.
+- **A cancel at the purge box no longer sweeps the head through the box**
+  (Discord report #7, the same fix as Kiln's `_PARK_END`). When the end
+  park starts with the head in the purge box (Y past 220 + the
+  `TRASH_OFFSET` dy, for example after a cancel during the print start),
+  it first leaves the box straight along Y. Before, the park to X/Y was
+  one diagonal move, and "purge box" moved X first, so the head could go
+  sideways into the waste chute lever. Nothing changes when the head is
+  outside the box, or on a system without Kiln's `_PURGE_BOX_POS`.
+- **Time estimate:** the park's bed travel is counted at 20 mm/s
+  (`PARK_END_Z_SPEED`), and its base time (`PARK_END_TIME`) goes from 6 s
+  to 5.5 s, since its 10 mm of bed travel is now 0.5 s. These are worked
+  out from the feed rates (F1200, `max_z_accel` 500), not measured in a
+  log. Park times your printer has already learned stay until new prints
+  replace them.
+- Tests: the new speed for every way, Y out of the box first for every
+  way and box offset (and no extra move outside the box or without
+  `_PURGE_BOX_POS`), and the default way against Kiln's own `_PARK_END`
+  when `KILN_OS=` names a Kiln tree.
+
 ## 0.2.4
 
 - **End park: into the purge box, bed all the way down.** Two new
