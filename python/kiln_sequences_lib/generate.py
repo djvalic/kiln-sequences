@@ -36,6 +36,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import hashlib
+import re
 
 from . import VERSION
 from .blocks import CATALOG, KINDS, LIVE_PARAMS, LIVE_VARS, SETTINGS
@@ -50,6 +51,17 @@ HEADER = """\
 # the Kiln Sequences page (Mainsail's menu, or KILN_SEQUENCES in the
 # console for the link); it rewrites this file. Generation %(gen)d.
 """
+HEADER_RE = re.compile(r"\A# kiln-sequences (\S+): generated")
+
+
+def header_version(text):
+    """The plugin version in a generated file's first line (HEADER), or
+    None when it isn't one of ours. The text itself is deterministic: the
+    same store, use switches and T0-T3 choice give the same bytes (files
+    sorted by name, every map built in a fixed order), so comparing it
+    with a fresh generate() tells whether the file is up to date."""
+    m = HEADER_RE.match(text or "")
+    return m.group(1) if m else None
 
 # Klipper's config reader cuts every line at its first '#' (configfile.py
 # "Strip trailing comment"), and ';' starts a comment too: neither may

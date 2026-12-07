@@ -1,0 +1,481 @@
+{
+ "advanced": false,
+ "default": {
+  "end": {
+   "blocks": [
+    {
+     "params": {
+      "lift": 10.0,
+      "lower": "by_lift",
+      "where": "position",
+      "x": 107.5,
+      "y": 215.0
+     },
+     "type": "park_end",
+     "when": "always"
+    },
+    {
+     "params": {
+      "seconds": 7
+     },
+     "type": "dwell",
+     "when": "always"
+    },
+    {
+     "params": {
+      "which": "both"
+     },
+     "type": "heaters_off",
+     "when": "always"
+    },
+    {
+     "params": {},
+     "type": "fan_off",
+     "when": "always"
+    },
+    {
+     "params": {},
+     "type": "motors_off",
+     "when": "always"
+    }
+   ],
+   "kind": "end",
+   "settings": {}
+  },
+  "start": {
+   "blocks": [
+    {
+     "params": {
+      "fan": "off",
+      "heater": "bed",
+      "target": "print",
+      "wait": "none",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "off",
+      "heater": "nozzle",
+      "target": "standby",
+      "wait": "none",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {},
+     "type": "home",
+     "when": "always"
+    },
+    {
+     "params": {
+      "z": 5.0
+     },
+     "status": "Heating bed and nozzle",
+     "type": "park_box",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "off",
+      "heater": "nozzle",
+      "target": "print",
+      "wait": "settle",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "change"
+    },
+    {
+     "params": {
+      "flush": "auto"
+     },
+     "type": "swap",
+     "when": "change"
+    },
+    {
+     "params": {
+      "fan": "on",
+      "heater": "nozzle",
+      "target": "standby",
+      "wait": "cool",
+      "wait_temp": "brush"
+     },
+     "status": "Heating bed and nozzle",
+     "type": "heat",
+     "when": "change"
+    },
+    {
+     "params": {
+      "fan": "if_hot",
+      "heater": "nozzle",
+      "target": "standby",
+      "wait": "settle",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "no_change"
+    },
+    {
+     "params": {},
+     "type": "brush",
+     "when": "always"
+    },
+    {
+     "params": {
+      "z": 5.0
+     },
+     "type": "park_box",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "off",
+      "heater": "bed",
+      "target": "print",
+      "wait": "reach",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {
+      "max": 600,
+      "mode": "time",
+      "per_degree": 3.0,
+      "points": 1,
+      "seconds": "auto"
+     },
+     "type": "soak",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "if_change",
+      "heater": "nozzle",
+      "target": "standby",
+      "wait": "settle",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {
+      "mode": "auto"
+     },
+     "type": "mesh",
+     "when": "always"
+    },
+    {
+     "params": {
+      "z": 5.0
+     },
+     "status": "Heating to print temperature",
+     "type": "park_box",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "off",
+      "heater": "bed",
+      "target": "print",
+      "wait": "none",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "off",
+      "heater": "nozzle",
+      "target": "print",
+      "wait": "settle",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {
+      "fan": "off",
+      "heater": "bed",
+      "target": "print",
+      "wait": "reach",
+      "wait_temp": "target"
+     },
+     "type": "heat",
+     "when": "always"
+    },
+    {
+     "params": {},
+     "type": "prime_line",
+     "when": "always"
+    }
+   ],
+   "kind": "start",
+   "live": [
+    "standby_temp",
+    "brush_temp",
+    "retract",
+    "z_speed",
+    "z_lift",
+    "box_z",
+    "soak_per_degree",
+    "soak_max",
+    "soak_mode",
+    "soak_points"
+   ],
+   "settings": {
+    "brush_temp": 180,
+    "retract": 3.0,
+    "standby_temp": 140,
+    "z_lift": 5.0,
+    "z_speed": 15.0
+   }
+  },
+  "swap": {
+   "blocks": [
+    {
+     "params": {
+      "flush": "auto",
+      "purge": "auto",
+      "rounds": "auto"
+     },
+     "type": "ifs_swap",
+     "when": "always"
+    }
+   ],
+   "kind": "swap",
+   "settings": {}
+  }
+ },
+ "files": {
+  "slug.gcode": {
+   "fingerprint": "e20f1a75b0e0fd8ffc325026",
+   "saved": 1796668838.368059,
+   "sequences": {
+    "start": {
+     "blocks": [
+      {
+       "params": {
+        "fan": "off",
+        "heater": "bed",
+        "target": "print",
+        "wait": "none",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "off",
+        "heater": "nozzle",
+        "target": "standby",
+        "wait": "none",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {},
+       "type": "home",
+       "when": "always"
+      },
+      {
+       "params": {
+        "seconds": 3
+       },
+       "type": "dwell",
+       "when": "always"
+      },
+      {
+       "params": {
+        "z": 5.0
+       },
+       "status": "Heating bed and nozzle",
+       "type": "park_box",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "off",
+        "heater": "nozzle",
+        "target": "print",
+        "wait": "settle",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "change"
+      },
+      {
+       "params": {
+        "flush": "auto"
+       },
+       "type": "swap",
+       "when": "change"
+      },
+      {
+       "params": {
+        "fan": "on",
+        "heater": "nozzle",
+        "target": "standby",
+        "wait": "cool",
+        "wait_temp": "brush"
+       },
+       "status": "Heating bed and nozzle",
+       "type": "heat",
+       "when": "change"
+      },
+      {
+       "params": {
+        "fan": "if_hot",
+        "heater": "nozzle",
+        "target": "standby",
+        "wait": "settle",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "no_change"
+      },
+      {
+       "params": {},
+       "type": "brush",
+       "when": "always"
+      },
+      {
+       "params": {
+        "z": 5.0
+       },
+       "type": "park_box",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "off",
+        "heater": "bed",
+        "target": "print",
+        "wait": "reach",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {
+        "max": 600,
+        "mode": "time",
+        "per_degree": 3.0,
+        "points": 1,
+        "seconds": "auto"
+       },
+       "type": "soak",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "if_change",
+        "heater": "nozzle",
+        "target": "standby",
+        "wait": "settle",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {
+        "mode": "auto"
+       },
+       "type": "mesh",
+       "when": "always"
+      },
+      {
+       "params": {
+        "z": 5.0
+       },
+       "status": "Heating to print temperature",
+       "type": "park_box",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "off",
+        "heater": "bed",
+        "target": "print",
+        "wait": "none",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "off",
+        "heater": "nozzle",
+        "target": "print",
+        "wait": "settle",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {
+        "fan": "off",
+        "heater": "bed",
+        "target": "print",
+        "wait": "reach",
+        "wait_temp": "target"
+       },
+       "type": "heat",
+       "when": "always"
+      },
+      {
+       "params": {},
+       "type": "prime_line",
+       "when": "always"
+      }
+     ],
+     "kind": "start",
+     "live": [
+      "standby_temp",
+      "brush_temp",
+      "retract",
+      "z_speed",
+      "z_lift",
+      "box_z",
+      "soak_per_degree",
+      "soak_max",
+      "soak_mode",
+      "soak_points"
+     ],
+     "settings": {
+      "brush_temp": 180,
+      "retract": 3.0,
+      "standby_temp": 140,
+      "z_lift": 5.0,
+      "z_speed": 15.0
+     }
+    }
+   },
+   "size": 27708,
+   "slicer": "OrcaSlicer 2.5.2"
+  }
+ },
+ "generation": 5,
+ "use": {
+  "end": true,
+  "start": true,
+  "swap": true
+ },
+ "version": 1
+}

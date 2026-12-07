@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased (0.3.0)
+## Unreleased (0.3.1)
+
+- **Fix: an update of the plugin now reaches the generated macros.**
+  sequences.cfg was only rewritten when something was saved (or T0-T3
+  changed), so after updating from 0.2.5 the print end still lacked
+  0.3.0's `_KILN_MOTION_RESET` / `_RESTORE_Z_OFFSET` until the next save
+  in the editor. When Klipper is ready, the file is now generated again
+  from the saved sequences (sequences.json) with Klipper's real status and
+  rewritten when it differs. Moonraker then says "sequences.cfg updated
+  by Kiln Sequences 0.3.1 (it was written by 0.2.5) ... restart Klipper
+  to load it". Klipper isn't restarted for you.
+  - Nothing you saved changes. T0-T3 follow the same rules as before
+    (Klipper's report of bambufy-compat and the IFS owner).
+  - An unchanged file isn't written and gets no warning.
+  - Never during a print: the update waits for the print's end (or the
+    next Klipper ready).
+  - A saved sequence that fails a rule of the new version is never let
+    through: nothing is written, and Moonraker says so.
+  - A sequences.json that can't be read keeps the last good
+    sequences.cfg.
+
+## 0.3.0
 
 Works on Kiln OS v1.2.1 (plugin API 1.17). What needs v1.2.2 (plugin API
 1.18) is guarded and left out before it, and the page says so.

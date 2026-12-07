@@ -719,22 +719,56 @@ class Service:
             return True
         return False
 
-    def refresh_tools(self, status):
-        """When Klipper is ready: sequences.cfg rewritten when its T0-T3
-        no longer fit (bambufy-compat enabled since, or the IFS owner
-        changed, or now confirmed). A new generation: the page asks for
-        the restart that loads it. True when rewritten."""
+    def refresh_cfg(self, status):
+        """When Klipper is ready (and after a print that deferred it):
+        sequences.cfg brought up to date with this version's generator,
+        from the saved sequences (sequences.json) and Klipper's real
+        status. Rewritten only when the text differs: an update of the
+        plugin (its header names the version that wrote it), T0-T3 that no
+        longer fit (bambufy-compat enabled since, the IFS owner changed,
+        or now confirmed), or the use switches the plugin API allows. A
+        new generation: the page asks for the restart that loads it.
+        Nothing the user saved changes; every saved sequence is checked
+        again (commit), a failure leaves both files as they were. Not from
+        a store that couldn't be read (store.load's "broken").
+
+        Never during a print, nor when the status doesn't say (the query
+        failed): {"deferred": True}, the caller tries again later.
+        Else {"written": bool, "tools": T0-T3 changed, "old": the version
+        that wrote the file (None when not ours or missing), "version"}."""
+        out = {"written": False, "tools": False, "deferred": False,
+               "old": None, "version": VERSION}
+        if "print_stats" not in status or is_printing(status):
+            out["deferred"] = True
+            return out
+        if self.data.get("broken"):
+            # sequences.json couldn't be read (kept aside, Moonraker warns):
+            # the last good sequences.cfg isn't replaced from an empty store
+            return out
         try:
             with open(self.cfg_path) as f:
-                have = "\n[gcode_macro T0]\n" in f.read()
-        except OSError:
-            return False
-        want = "\n[gcode_macro T0]\n" in self._generate(status)
+                have = f.read()
+        except FileNotFoundError:
+            have = None
+        out["old"] = generate.header_version(have)
+        want = self._generate(status)
         if have == want:
-            return False
-        self.data["generation"] = int(self.data.get("generation", 0)) + 1
-        self.commit(status)
-        return True
+            return out
+        tool = "\n[gcode_macro T0]\n"
+        out["tools"] = have is not None and (tool in have) != (tool in want)
+        gen = int(self.data.get("generation", 0))
+        self.data["generation"] = gen + 1
+        try:
+            self.commit(status)
+        except BaseException:
+            self.data["generation"] = gen
+            raise
+        out["written"] = True
+        return out
+
+    def refresh_tools(self, status):
+        """refresh_cfg, True when sequences.cfg was rewritten."""
+        return self.refresh_cfg(status)["written"]
 
     def map_tool_gcode(self, payload, status):
         ps = (status.get("print_stats") or {}).get("state", "")

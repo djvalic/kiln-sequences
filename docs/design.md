@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.3.0)
+# Kiln Sequences: design (v0.3.1)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -222,7 +222,7 @@ the tool changes (`Service.tools_blocked`):
   `plugins.cfg`); the last report is kept for writes without one (a file
   rename). At Moonraker's start (`ensure_cfg`) Klipper hasn't reported
   yet, so a missing sequences.cfg is written without them; when Klipper
-  is ready, `refresh_tools` writes them in (a restart loads them).
+  is ready, `refresh_cfg` writes them in (a restart loads them).
 
 ## Block model
 
@@ -650,9 +650,8 @@ Events the component handles:
   `current.py`) and sends `ok` (below).
 - **`file_manager:filelist_changed`:** for any G-code change it sends `ok`
   again; a move also moves the entry.
-- **`server:klippy_ready`** also: sequences.cfg rewritten if its T0-T3
-  no longer fit (`refresh_tools`), and the live values sent
-  (`live_gcode`).
+- **`server:klippy_ready`** also: sequences.cfg brought up to date
+  (`refresh_cfg`, below), and the live values sent (`live_gcode`).
 - **`job_state:state_changed`:**
   - `started`: the print-start check (below);
   - `started`: also notes whether the first colour changes (for the
@@ -661,7 +660,47 @@ Events the component handles:
   - `complete`, `cancelled`, `error`: add the print's purge to
     `kiln_seq_purge_mm` while a saved start has a Purge box full check;
   - `complete`, `cancelled`, `error`: clear the mark log, only if no new
-    start began since (`CLEAR=<run>`).
+    start began since (`CLEAR=<run>`);
+  - `complete`, `cancelled`, `error`: the sequences.cfg refresh that a
+    print put off at `klippy_ready`.
+
+**Keeping sequences.cfg up to date** (`Service.refresh_cfg`, v0.3.1).
+sequences.cfg is only written by a save, a reset, a switch, a rename, or
+at Moonraker's start when it is missing (`ensure_cfg`). An update of the
+plugin changes the generator but not the store, so before v0.3.1 a file
+written by the old version stayed until the user saved something: 0.3.0's
+end fix (`_KILN_MOTION_RESET`, `_RESTORE_Z_OFFSET`) never reached a
+0.2.5 file. Now, when Klipper is ready, the file is generated again from
+sequences.json with Klipper's real status (the use switches the plugin
+API allows, T0-T3 by `tools_blocked`) and compared byte for byte with
+the one on disk:
+
+- Equal: nothing written, no warning.
+- Different: a new generation, then `commit` (every saved sequence
+  checked again by the current rules, the cfg then the store written
+  atomically). Moonraker warns "sequences.cfg updated by Kiln Sequences
+  0.3.1 (it was written by 0.2.5) ... restart Klipper to load it"
+  (`kiln_sequences_update`; the version comes from the file's first
+  line, `generate.header_version`), or the T0-T3 warning as before
+  (`kiln_sequences_tools`) when T0-T3 changed. Klipper is never
+  restarted by the plugin; the page shows the restart as needed (the
+  generation differs).
+- A saved sequence that fails a rule of the new version: nothing is
+  written (a rule is never weakened to let it through), Moonraker warns
+  "couldn't be brought up to date"; the page shows the failing check
+  when that sequence is opened.
+- A sequences.json that couldn't be read (kept aside as `.broken-<time>`,
+  Moonraker warns): the last good sequences.cfg is kept, not replaced
+  from the empty store.
+- During a print (`printing`, `paused`) or when Klipper's status could
+  not be read (no `print_stats`): not written, put off to the print's
+  end event or the next `klippy_ready`.
+
+The comparison needs a deterministic generator: the same store, switches
+and T0-T3 choice give the same bytes (files sorted by name, maps built in
+a fixed order, no time or random values), including a store read back
+after Moonraker's restart (`sort_keys` JSON) against the one the page
+saved. A test keeps it so (`tests/test_store.py` Upgrade).
 
 ## Login
 

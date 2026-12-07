@@ -29,6 +29,11 @@ file.
   www-data): sequences.cfg, sequences.json, learned.json and navi.json are
   written 0644 and a new folder 0755, whatever the umask; files an older
   version wrote 0600 become 0644 at the next start; other bits are kept.
+- Plugin updates (v0.3.1): when Klipper is ready, a sequences.cfg an
+  older version wrote (fixtures/sequences_v025.*) is regenerated from the
+  store with the new generator, the saved sequences and T0-T3 kept; an
+  unchanged file isn't written; never during a print or without a status;
+  a store that fails a rule leaves both files.
 
 usage: python3 tests/test_store.py
 """
@@ -43,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kseq  # noqa: E402
 
 from kiln_sequences_lib import blocks, gcodefile, ifslane, navi  # noqa: E402
-from kiln_sequences_lib import store  # noqa: E402
+from kiln_sequences_lib import VERSION, generate, store  # noqa: E402
 from kiln_sequences_lib.service import Service  # noqa: E402
 
 SLUG_SRC = kseq.fixture("slug_curled_up_NOBRIMS.gcode")
@@ -699,6 +704,178 @@ class FileModes(unittest.TestCase):
         self.assertFalse(store.make_readable(self.svc.cfg_path))
         self.assertFalse(store.make_readable(
             os.path.join(self.d, "missing")))
+
+
+class Upgrade(unittest.TestCase):
+    """After an update of the plugin, Klipper ready: sequences.cfg is
+    regenerated from sequences.json with this version's generator (the
+    0.3.0 end fix reaches a file 0.2.5 wrote), the saved sequences kept,
+    T0-T3 as Klipper's status says; never during a print or without a
+    status; no write when nothing differs."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.cfg = os.path.join(self.d, "config")
+        self.gc = os.path.join(self.d, "gcodes")
+        os.makedirs(os.path.join(self.cfg, "kiln-sequences"))
+        os.makedirs(self.gc)
+        shutil.copy(SLUG_SRC, os.path.join(self.gc, "slug.gcode"))
+        # What 0.2.5 left (tests/fixtures: made with 0.2.5's code from a
+        # store with the three switches on, its own end default with a
+        # 7 s dwell, slug.gcode's own start with a 3 s dwell, T0-T3 in)
+        for ext in ("cfg", "json"):
+            shutil.copy(kseq.fixture("sequences_v025." + ext),
+                        os.path.join(self.cfg, "kiln-sequences",
+                                     "sequences." + ext))
+        self.st = kseq.load_status()
+        self.svc = Service(self.cfg, self.gc)
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def text(self):
+        with open(self.svc.cfg_path) as f:
+            return f.read()
+
+    def store_json(self):
+        with open(self.svc.store_path) as f:
+            return json.load(f)
+
+    def end_default(self):
+        cp = kseq.read_cfg(self.text())
+        return cp.get("gcode_macro _KILN_SEQ_END_DEFAULT", "gcode")
+
+    def test_v025_file_regenerated(self):
+        before = self.store_json()
+        self.assertEqual(generate.header_version(self.text()), "0.2.5")
+        self.assertNotIn("_RESTORE_Z_OFFSET", self.end_default())
+        self.assertFalse(self.svc.ensure_cfg({}))     # Moonraker's start
+        self.assertEqual(generate.header_version(self.text()), "0.2.5")
+        res = self.svc.refresh_cfg(self.st)           # Klipper ready
+        self.assertEqual(res, {"written": True, "tools": False,
+                               "deferred": False, "old": "0.2.5",
+                               "version": VERSION})
+        text = self.text()
+        self.assertEqual(generate.header_version(text), VERSION)
+        end = self.end_default()
+        self.assertIn("_KILN_MOTION_RESET", end)
+        self.assertIn("_RESTORE_Z_OFFSET", end)
+        self.assertIn("G4 P7000", end)                # the saved dwell
+        # The file's own start, the switches and T0-T3 (confirmed) kept
+        names = [x.split(" ", 1)[1] for x in kseq.read_cfg(text).sections()]
+        for n in ("PRINT_START", "PRINT_END", "T0", "T3",
+                  "_KILN_SEQ_START_" + generate.file_id("slug.gcode")):
+            self.assertIn(n, names)
+        after = self.store_json()
+        self.assertEqual(after["generation"], before["generation"] + 1)
+        for k in ("default", "files", "use", "advanced"):
+            self.assertEqual(after[k], before[k], k)
+        st = kseq.deep(self.st)
+        st["gcode_macro _KILN_SEQ_FILES"] = {"generation":
+                                             before["generation"]}
+        self.assertTrue(self.svc.state(st)["restart_needed"])
+        # The same as this version writes from the store; once only
+        self.assertEqual(text, Service(self.cfg, self.gc)._generate(self.st))
+        self.assertFalse(self.svc.refresh_cfg(self.st)["written"])
+        self.assertFalse(Service(self.cfg, self.gc).refresh_cfg(
+            self.st)["written"])
+        self.assertEqual(self.store_json()["generation"],
+                         before["generation"] + 1)
+
+    def test_no_change_no_write(self):
+        self.svc.refresh_cfg(self.st)
+        gen = self.svc.data["generation"]
+        os.utime(self.svc.cfg_path, ns=(1, 1))
+        svc = Service(self.cfg, self.gc)          # Moonraker restarted
+        self.assertFalse(svc.ensure_cfg({}))
+        res = svc.refresh_cfg(self.st)
+        self.assertEqual((res["written"], res["tools"], res["deferred"],
+                          res["old"]), (False, False, False, VERSION))
+        self.assertEqual(os.stat(svc.cfg_path).st_mtime_ns, 1)
+        self.assertEqual(svc.data["generation"], gen)
+
+    def test_deterministic_after_reload(self):
+        """A save from the page (keys in any order) and the same store read
+        back after a restart generate the same bytes: no rewrite, no
+        warning after every Moonraker restart."""
+        st = self.st
+        for kind in ("start", "swap", "end"):
+            seq = blocks.kiln_default(kind)
+            seq = json.loads(json.dumps(seq), object_pairs_hook=lambda p:
+                             dict(reversed(p)))
+            self.svc.save({"target": "default", "kind": kind,
+                           "sequence": seq}, st)
+        written = self.text()
+        svc = Service(self.cfg, self.gc)
+        self.assertEqual(svc._generate(st), written)
+        self.assertFalse(svc.refresh_cfg(st)["written"])
+
+    def test_not_during_a_print(self):
+        before = self.text()
+        for state in ("printing", "paused"):
+            st = kseq.deep(self.st)
+            st["print_stats"]["state"] = state
+            res = self.svc.refresh_cfg(st)
+            self.assertTrue(res["deferred"])
+            self.assertFalse(res["written"])
+            self.assertEqual(self.text(), before)
+        # No status (the query failed): not known, left as well
+        st = kseq.deep(self.st)
+        del st["print_stats"]
+        self.assertTrue(self.svc.refresh_cfg(st)["deferred"])
+        self.assertTrue(self.svc.refresh_cfg({})["deferred"])
+        self.assertEqual(self.text(), before)
+        # Print over: written
+        st = kseq.deep(self.st)
+        st["print_stats"]["state"] = "complete"
+        self.assertTrue(self.svc.refresh_cfg(st)["written"])
+        self.assertIn("_RESTORE_Z_OFFSET", self.end_default())
+
+    def test_tools_follow_klipper(self):
+        """T0-T3 as the real status says, the same rules as before."""
+        st = kseq.deep(self.st)
+        st["ad5x_plugins"]["enabled"] = ["bambufy-compat", "sequences"]
+        res = self.svc.refresh_cfg(st)
+        self.assertTrue(res["written"])
+        self.assertTrue(res["tools"])
+        self.assertNotIn("[gcode_macro T0]", self.text())
+        self.assertIn("_RESTORE_Z_OFFSET", self.end_default())
+        res = self.svc.refresh_cfg(self.st)      # disabled again
+        self.assertTrue(res["tools"])
+        self.assertIn("[gcode_macro T0]", self.text())
+        st = kseq.deep(self.st)
+        st["ad5x_plugins"]["ifs_owner"] = "happy-hare"
+        self.assertTrue(self.svc.refresh_cfg(st)["tools"])
+        self.assertNotIn("[gcode_macro T0]", self.text())
+
+    def test_broken_store_keeps_cfg(self):
+        """sequences.json unreadable: kept aside, and the last good
+        sequences.cfg isn't replaced from the empty store."""
+        before = self.text()
+        with open(self.svc.store_path, "w") as f:
+            f.write("{not json")
+        svc = Service(self.cfg, self.gc)
+        self.assertTrue(svc.data.get("broken"))
+        self.assertFalse(svc.refresh_cfg(self.st)["written"])
+        self.assertEqual(self.text(), before)
+
+    def test_failing_rule_leaves_both(self):
+        """A store that fails a rule of this version (here hand-edited:
+        the file's start without its home) isn't written in, never let
+        through: both files stay as they were, the caller warns."""
+        data = self.store_json()
+        seq = data["files"]["slug.gcode"]["sequences"]["start"]
+        seq["blocks"] = [b for b in seq["blocks"] if b["type"] != "home"]
+        with open(self.svc.store_path, "w") as f:
+            json.dump(data, f)
+        cfg_before, store_before = self.text(), self.store_json()
+        svc = Service(self.cfg, self.gc)
+        with self.assertRaises(blocks.SequenceError) as e:
+            svc.refresh_cfg(self.st)
+        self.assertIn("slug.gcode", str(e.exception))
+        self.assertEqual(self.text(), cfg_before)
+        self.assertEqual(self.store_json(), store_before)
+        self.assertEqual(svc.data["generation"], store_before["generation"])
 
 
 class Navi(unittest.TestCase):

@@ -11,6 +11,8 @@ completed print's block marks are learned and the log cleared only if no
 new start began since (CLEAR=<run>), and the learned times can be reset.
 When Klipper is ready the confirmed PRINT_START variables are sent (live),
 and sequences.cfg loses its T0-T3 when bambufy-compat was enabled since.
+After an update of the plugin sequences.cfg is regenerated when Klipper is
+ready, with a warning to restart Klipper (after the print during one).
 
 usage: python3 tests/test_component.py
 """
@@ -455,6 +457,107 @@ class PrintEvents(unittest.TestCase):
             "SAVE_VARIABLE VARIABLE=kiln_seq_purge_mm VALUE=0"])
         with self.assertRaises(ServerError):
             self.call("purge", {"action": "x"})
+
+class Upgrade(unittest.TestCase):
+    """Moonraker starts with the files 0.2.5 left (an update of the
+    plugin): when Klipper is ready sequences.cfg is regenerated (the end
+    fix reaches it) with a warning to restart Klipper, which isn't
+    restarted from here; during a print only after the print."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.cfg_dir = os.path.join(self.d, "config")
+        self.seq_dir = os.path.join(self.cfg_dir, "kiln-sequences")
+        os.makedirs(self.seq_dir)
+        os.makedirs(os.path.join(self.d, "gcodes"))
+        shutil.copy(kseq.fixture("slug_curled_up_NOBRIMS.gcode"),
+                    os.path.join(self.d, "gcodes", "slug.gcode"))
+        for ext in ("cfg", "json"):
+            shutil.copy(kseq.fixture("sequences_v025." + ext),
+                        os.path.join(self.seq_dir, "sequences." + ext))
+        self.status = kseq.load_status()
+        self.srv = Server(self.d, self.status)
+        self.kl = self.srv.comps["klippy_apis"]
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def start(self):
+        self.c = K.load_component(Config(self.srv))
+        run(self.c.component_init())
+        run(self.c._on_ready())
+
+    def text(self):
+        with open(os.path.join(self.seq_dir, "sequences.cfg")) as f:
+            return f.read()
+
+    def end_default(self):
+        return kseq.read_cfg(self.text()).get(
+            "gcode_macro _KILN_SEQ_END_DEFAULT", "gcode")
+
+    def test_updated_with_warning(self):
+        self.start()
+        self.assertIn("_RESTORE_Z_OFFSET", self.end_default())
+        self.assertIn("_KILN_MOTION_RESET", self.end_default())
+        self.assertIn("[gcode_macro T0]", self.text())
+        msg = self.srv.warnings[K.WARN_UPDATE]
+        self.assertIn("updated by Kiln Sequences %s (it was written by "
+                      "0.2.5)" % K.VERSION, msg)
+        self.assertIn("restart Klipper", msg)
+        self.assertNotIn(K.WARN_TOOLS, self.srv.warnings)
+        self.assertNotIn("RESTART", " ".join(self.kl.gcode))
+        # The next ready (Klipper restarted): nothing to do
+        self.srv.warnings.clear()
+        text = self.text()
+        run(self.c._on_ready())
+        self.assertEqual(self.text(), text)
+        self.assertEqual(self.srv.warnings, {})
+
+    def test_no_change_no_warning(self):
+        self.start()
+        self.srv.warnings.clear()
+        text = self.text()
+        self.start()                      # Moonraker restarted
+        self.assertEqual(self.text(), text)
+        self.assertEqual(self.srv.warnings, {})
+
+    def test_after_the_print(self):
+        before = self.text()
+        self.status["print_stats"] = {"state": "printing",
+                                      "filename": "slug.gcode"}
+        self.start()                      # Moonraker restarted mid-print
+        self.assertEqual(self.text(), before)
+        self.assertEqual(self.srv.warnings, {})
+        run(self.c._on_ready())
+        self.assertEqual(self.text(), before)
+        self.status["print_stats"]["state"] = "complete"
+        run(self.srv.events["job_state:state_changed"](
+            "complete", {}, {"filename": "slug.gcode"}))
+        self.assertIn("_RESTORE_Z_OFFSET", self.end_default())
+        self.assertIn("0.2.5", self.srv.warnings[K.WARN_UPDATE])
+
+    def test_tools_change_warns_as_before(self):
+        self.status["ad5x_plugins"]["enabled"] = ["bambufy-compat",
+                                                  "sequences"]
+        self.start()
+        self.assertNotIn("[gcode_macro T0]", self.text())
+        self.assertIn("_RESTORE_Z_OFFSET", self.end_default())
+        self.assertIn("bambufy-compat", self.srv.warnings[K.WARN_TOOLS])
+
+    def test_failing_rule_warns(self):
+        p = os.path.join(self.seq_dir, "sequences.json")
+        with open(p) as f:
+            data = json.load(f)
+        seq = data["files"]["slug.gcode"]["sequences"]["start"]
+        seq["blocks"] = [b for b in seq["blocks"] if b["type"] != "home"]
+        with open(p, "w") as f:
+            json.dump(data, f)
+        before = self.text()
+        self.start()
+        self.assertEqual(self.text(), before)
+        self.assertIn("couldn't be brought up to date",
+                      self.srv.warnings[K.WARN_UPDATE])
+
 
 if __name__ == "__main__":
     unittest.main()

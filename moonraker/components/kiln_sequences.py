@@ -32,10 +32,13 @@
 # Uploads use Moonraker's own POST /server/files/upload.
 # Remote method kiln_sequences_link (the KILN_SEQUENCES macro): the page's
 # link in the console.
-# Events: when Klipper is ready, sequences.cfg is rewritten if its T0-T3
-# no longer fit (bambufy-compat enabled since: they are left out; the page
-# asks for a restart), and Kiln's PRINT_START variables are checked with
-# the starts that follow them and sent as confirmed (_KILN_SEQ_FILES live);
+# Events: when Klipper is ready, sequences.cfg is regenerated from the
+# saved sequences and rewritten if it differs (an update of the plugin, or
+# T0-T3 that no longer fit: bambufy-compat enabled since, they are left
+# out), with a Moonraker warning to restart Klipper; during a print that
+# waits for the print's end. Then Kiln's PRINT_START variables are checked
+# with the starts that follow them and sent as confirmed (_KILN_SEQ_FILES
+# live);
 # then and whenever a G-code file changes, the files whose fingerprint
 # still matches their saved sequence are sent to Klipper (_KILN_SEQ_FILES
 # ok); when a print starts, a file changed since its sequence was saved
@@ -83,6 +86,7 @@ CFG_KEYS = ("extruder", "heater_bed", "stepper_z", "ifs", "bed_mesh",
 WARN_PRINT = "kiln_sequences_print"
 WARN_LIVE = "kiln_sequences_live"
 WARN_TOOLS = "kiln_sequences_tools"
+WARN_UPDATE = "kiln_sequences_update"
 
 
 class KilnSequences:
@@ -96,6 +100,8 @@ class KilnSequences:
         self.cfg_settings: Dict[str, Any] = {}
         self.lock = asyncio.Lock()
         self._ok_task: Any = None
+        # sequences.cfg's refresh was put off (a print, or no status)
+        self._refresh_pending = False
         for name in WEB:
             self.server.register_endpoint(
                 "/server/kiln_sequences/" + name, ["GET"],
@@ -184,19 +190,48 @@ class KilnSequences:
         except Exception:
             logging.exception("kiln_sequences: configfile")
         st = await self._status()
-        async with self.lock:
-            try:
-                if await self._run(self.svc.refresh_tools, st):
-                    msg = ("Kiln Sequences: T0-T3 changed in sequences.cfg "
-                           "(%s) - restart Klipper to load it." % (
-                               self.svc.tools_blocked(st) or
-                               "nothing else drives them now"))
-                    logging.info(msg)
-                    self.server.add_warning(msg, warn_id=WARN_TOOLS)
-            except Exception:
-                logging.exception("kiln_sequences: T0-T3 refresh")
+        await self.refresh_cfg(st)
         await self.push_live(st)
         await self.push_ok()
+
+    async def refresh_cfg(self, st: Dict[str, Any]) -> None:
+        """sequences.cfg brought up to date (svc.refresh_cfg): after an
+        update of the plugin, or when its T0-T3 no longer fit. Rewritten
+        with a Moonraker warning to restart Klipper (never restarted from
+        here); during a print, or when Klipper's status couldn't be read,
+        left for the end of the print or the next ready."""
+        async with self.lock:
+            try:
+                res = await self._run(self.svc.refresh_cfg, st)
+            except Exception as e:
+                logging.exception("kiln_sequences: sequences.cfg refresh")
+                self.server.add_warning(
+                    "Kiln Sequences: sequences.cfg couldn't be brought up "
+                    "to date (%s); Klipper keeps the one it has. Open the "
+                    "Kiln Sequences page." % e, warn_id=WARN_UPDATE)
+                return
+        self._refresh_pending = res["deferred"]
+        if not res["written"]:
+            return
+        if res["tools"]:
+            msg = ("Kiln Sequences: T0-T3 changed in sequences.cfg "
+                   "(%s) - restart Klipper to load it." % (
+                       self.svc.tools_blocked(st) or
+                       "nothing else drives them now"))
+            wid = WARN_TOOLS
+        else:
+            wid = WARN_UPDATE
+            msg = "Kiln Sequences: sequences.cfg "
+            if res["old"] != res["version"]:
+                msg += ("updated by Kiln Sequences %s (it was written by "
+                        "%s)" % (res["version"],
+                                 res["old"] or "an unknown version"))
+            else:
+                msg += "brought up to date with the saved sequences"
+            msg += ", your saved sequences unchanged - restart Klipper to " \
+                "load it."
+        logging.info(msg)
+        self.server.add_warning(msg, warn_id=wid)
 
     async def push_live(self, st: Dict[str, Any]) -> None:
         """Tell Klipper which PRINT_START variables the starts may follow
@@ -290,6 +325,9 @@ class KilnSequences:
                 self._gcode_bg(gcode)
         except Exception:
             logging.exception("kiln_sequences: purge box count")
+        if self._refresh_pending:
+            # Put off at Klipper's ready because a print ran: now
+            await self.refresh_cfg(await self._status())
         kapis = self.server.lookup_component("klippy_apis")
         try:
             res = await kapis.query_objects(
