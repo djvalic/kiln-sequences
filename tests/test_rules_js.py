@@ -103,6 +103,33 @@ def cases():
         out.append((blocks.normalize({"kind": "end", "blocks": [
             blocks.block("park_end", **way), blocks.block("heaters_off")]},
             "end"), None))
+    # v0.3.0 blocks at every place: the checks, the nudge, guard off
+    for blk in (blocks.block("check_spools"), blocks.block("purge_full"),
+                blocks.block("z_nudge", mm=0.05),
+                blocks.block("z_nudge", mm=-0.1),
+                blocks.block("guard_off"), blocks.block("shake"),
+                blocks.block("sound"), blocks.block("light"),
+                blocks.block("aux_fan")):
+        for info in (None, slug):
+            for i in range(len(base["blocks"]) + 1):
+                s = kseq.deep(base)
+                s["blocks"].insert(i, kseq.deep(blk))
+                out.append((blocks.normalize(s, "start"), info))
+    end_base = blocks.kiln_default("end")
+    for blk in (blocks.block("brush_end"), blocks.block("unload"),
+                blocks.block("shake"), blocks.block("cool_bed"),
+                blocks.block("notify"), blocks.block("sound")):
+        for park in ({}, {"lift": 0}, {"lower": "to_bottom", "lift": 0}):
+            for i in range(len(end_base["blocks"]) + 1):
+                s = kseq.deep(end_base)
+                s["blocks"][0]["params"].update(park)
+                s["blocks"].insert(i, kseq.deep(blk))
+                out.append((blocks.normalize(s, "end"), None))
+    for temp in ("auto", 170, 190, 215, 230, 300):
+        sw = blocks.normalize({"kind": "swap", "blocks": [
+            blocks.block("ifs_swap", temp=temp)]}, "swap")
+        for info in (None, slug, petg):
+            out.append((sw, info))
     return [c if len(c) == 3 else (c[0], c[1], None) for c in out]
 
 
@@ -132,7 +159,8 @@ class Parity(unittest.TestCase):
             if slots and safety.errors(py) and not safety.errors(
                     safety.check(seq, info)):
                 slot_flagged += 1      # refused only because of a slot
-        self.assertGreater(flagged, len(cs) // 2)
+        # (v0.3.0's cases put good blocks at good places too)
+        self.assertGreater(flagged, len(cs) // 3)
         self.assertGreater(slot_flagged, 10)
 
 

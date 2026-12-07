@@ -379,9 +379,48 @@
       case 'ifs_swap':
         return 'Flush ' + (p.flush === 'auto' ? 'auto' : p.flush + ' mm') + ', rounds ' +
           p.rounds + ', ' + {auto: 'prime only when the slicer purges',
-            purge: 'always purge at the box', prime: 'prime only'}[p.purge];
+            purge: 'always purge at the box', prime: 'prime only'}[p.purge] +
+          (p.temp !== undefined && p.temp !== 'auto' ? ', nozzle ' + p.temp + ' C' : '');
+      case 'brush': case 'brush_end':
+        return passesText(p.passes);
+      case 'prime_line':
+        if (p.line === 'off') return 'Off: no line (the slicer\'s own purge line, if any, draws)';
+        return (p.length === 'auto' || p.length === undefined ? 'Kiln\'s length' : p.length + ' mm') +
+          (p.speed !== undefined && p.speed !== 'auto' ? ' at ' + p.speed + ' mm/min' : '') +
+          (p.flow !== undefined && p.flow !== 'auto' ? ', flow ' + p.flow : '');
+      case 'check_spools':
+        var maps = [0, 1, 2, 3].filter(function (t) { return p['t' + t] !== 'keep'; })
+          .map(function (t) { return 'T' + t + ' to slot ' + p['t' + t]; });
+        return (maps.length ? 'Maps ' + maps.join(', ') + ', then checks ' : 'Checks ') +
+          (S.file ? 'each tool of this file' : 'the first tool') + ': material' +
+          (p.colour === 'check' ? ' and colour (within ' + p.tolerance + ')' : '');
+      case 'purge_full':
+        var pg = S.state.purge || {};
+        return 'Stops over ' + p.limit + ' mm (about ' + Math.round(pg.mm || 0) + ' mm now)';
+      case 'z_nudge':
+        return (p.mm > 0 ? '+' : '') + Number(p.mm).toFixed(2) + ' mm for this print, not saved';
+      case 'guard_off': return 'The nozzle guard stays off for this file';
+      case 'shake': return p.times + ' time(s) into the box and back';
+      case 'light': return 'Chamber light ' + p.brightness + ' %';
+      case 'sound': return p.sound === 'beep' ? 'Beep (M300)' : 'Sound: ' + p.sound;
+      case 'aux_fan': return 'Aux fan ' + p.speed + ' %';
+      case 'unload': return 'IFS_UNLOAD while hot (skipped when another plugin drives the IFS)';
+      case 'cool_bed':
+        return 'Bed off, wait until at most ' + p.temp + ' C (at most ' + p.minutes +
+          ' min)' + (p.fan === 'on' ? ', part fan on' : '') + (p.beep === 'on' ? ', beep' : '');
+      case 'notify':
+        return '"' + p.message + (p.file === 'yes' ? ': <file>' : '') + '"' +
+          (p.photo === 'yes' ? ', photo' : p.photo === 'no' ? ', no photo' : '') +
+          (p.snapshot === 'yes' ? ', camera snapshot' : '');
       default: return catalog()[b.type].help || '';
     }
+  }
+
+  function passesText(v) {
+    var t = v === undefined || v === 'auto' ? 'Kiln\'s number of passes' : v + ' pass(es)';
+    if (v !== undefined && v !== 'auto' && !S.state.api_118)
+      t += ' (this Kiln brushes its own number: passes need v1.2.2, plugin API 1.18)';
+    return t;
   }
 
   // --- the block editor ------------------------------------------------
@@ -422,10 +461,16 @@
       inp.oninput = function () { if (inp.value !== '') onchange(Number(inp.value)); };
       return inp;
     }
-    if (t === 'int_or_auto') {
+    if (t === 'text') {
+      var tx = el('input', {type: 'text', maxlength: 60, value: value});
+      tx.oninput = function () { onchange(tx.value); };
+      return tx;
+    }
+    if (t === 'int_or_auto' || t === 'float_or_auto') {
       var w2 = el('span', {class: 'temp'});
       var auto = el('input', {type: 'checkbox', checked: value === 'auto'});
-      var n2 = el('input', {type: 'number', min: spec.min, max: spec.max, step: 1,
+      var n2 = el('input', {type: 'number', min: spec.min, max: spec.max,
+        step: t === 'int_or_auto' ? 1 : 'any',
         class: 'num', value: value === 'auto' ? '' : value});
       n2.style.display = value === 'auto' ? 'none' : '';
       auto.onchange = function () {
@@ -471,6 +516,8 @@
           b.params.wait === 'none') return;
       if (b.type === 'park_end' && ((k === 'lift' && b.params.lower === 'to_bottom') ||
           ((k === 'x' || k === 'y') && b.params.where === 'purge_box'))) return;
+      if (b.type === 'prime_line' && k !== 'line' && b.params.line === 'off') return;
+      if (b.type === 'check_spools' && k === 'tolerance' && b.params.colour !== 'check') return;
       f.appendChild(el('label', {class: 'fl'}, [
         el('span', {text: spec.label || k}),
         // a setting added after the sequence was saved shows its default
@@ -485,7 +532,9 @@
             (kind === 'start' && liveName(b, k) ? liveNote(S.work.start, liveName(b, k)) : '')}) : null
       ]));
     });
-    if (kind === 'start') {
+    var note = blockNote(b);
+    if (note) f.appendChild(el('div', {class: 'banner warn', text: note}));
+    if (kind === 'start' && !cat.file_only) {
       f.appendChild(el('label', {class: 'fl'}, [el('span', {text: 'Runs'}),
         field({type: 'choice', choices: ['always', 'change', 'no_change']}, b.when,
           function (v) { b.when = v; changed(kind); }),
@@ -498,6 +547,28 @@
       f.appendChild(el('label', {class: 'fl'}, [el('span', {text: 'Step text'}), stx]));
     }
     return f;
+  }
+
+  // What a block can't do on this Kiln, or what to know before using it
+  function blockNote(b) {
+    var p = b.params, st = S.state;
+    if ((b.type === 'brush' || b.type === 'brush_end') && p.passes !== 'auto' &&
+        p.passes !== undefined && !st.api_118)
+      return 'Passes need Kiln v1.2.2 (plugin API 1.18). This Kiln (' +
+        (st.api_version || 'unknown') + ') brushes its own number of passes.';
+    if (b.type === 'guard_off')
+      return 'Nothing stops this print when the nozzle hits it or the bed: the ' +
+        'nozzle guard isn\'t armed for this file. Only for a print the guard stops by mistake.';
+    if (b.type === 'z_nudge' && p.mm < 0)
+      return 'Negative: the nozzle comes closer to the bed for the first layer. ' +
+        'Start small (-0.02 mm); too close scrapes the bed.';
+    if (b.type === 'unload' && st.ifs_owner)
+      return st.ifs_owner + ' drives the IFS: this block does nothing.';
+    if (b.type === 'purge_full')
+      return 'The count is an estimate (this plugin\'s purge estimate per print, ' +
+        'added when a print ends). Empty the box, then Reset it under Settings ' +
+        '(or run KILN_SEQ_PURGE_EMPTIED).';
+    return '';
   }
 
   function move(kind, i, d) {
@@ -630,6 +701,7 @@
       var c = cat[t];
       if (c.kinds.indexOf(kind) < 0) return;
       if (c.advanced && !S.state.advanced) return;
+      if (c.file_only && !S.file) return;
       pal.appendChild(el('button', {class: 'btn small ghost', text: '+ ' + c.title,
         onclick: function () { addBlock(kind, t); }}));
     });
@@ -853,6 +925,25 @@
             .then(function () { say('Learned times reset: the defaults are used.', 'ok'); })
             .catch(function (e) { say(e.message, 'error'); });
         }})]));
+    panel.appendChild(el('h3', {text: 'Purge box'}));
+    var pg = st.purge || {};
+    panel.appendChild(el('p', {class: 'muted', text: pg.limit ?
+      'About ' + Math.round(pg.mm || 0) + ' mm of filament went into the purge box ' +
+      'since it was last emptied (an estimate, counted when a print ends); the ' +
+      'Purge box full check stops a print over ' + pg.limit + ' mm.' :
+      'Not counted: no saved print start has a Purge box full check.'}));
+    panel.appendChild(el('div', {class: 'tools-row'}, [
+      el('button', {class: 'btn small ghost', text: 'I emptied the purge box (reset)',
+        onclick: function () {
+          api('purge', {action: 'reset'}).then(function () { return refresh(true); })
+            .then(function () { say('Purge box count back to 0.', 'ok'); })
+            .catch(function (e) { say(e.message, 'error'); });
+        }})]));
+    if (!st.api_118)
+      panel.appendChild(el('p', {class: 'muted', text: 'This Kiln (plugin API ' +
+        (st.api_version || 'unknown') + ') has no motion reset at the print end and no ' +
+        'brush passes: both come with Kiln v1.2.2 (plugin API 1.18). The sequences ' +
+        'leave them out until then.'}));
     panel.appendChild(el('h3', {text: 'Menu'}));
     panel.appendChild(el('p', {class: 'muted', text: 'Mainsail lists this page in its ' +
       'menu (.theme/navi.json, added while the plugin is on). Fluidd has no custom ' +

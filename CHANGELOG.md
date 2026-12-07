@@ -1,5 +1,79 @@
 # Changelog
 
+## Unreleased (0.3.0)
+
+Works on Kiln OS v1.2.1 (plugin API 1.17). What needs v1.2.2 (plugin API
+1.18) is guarded and left out before it, and the page says so.
+
+- **Fix: the print end now does what Kiln's `PRINT_END` does around its
+  steps.** Every end runs `_KILN_MOTION_RESET` (v1.2.2: speed and flow
+  factors back to 100 %, the config's velocity limits) before its first
+  block, and `_RESTORE_Z_OFFSET` (the live Z offset back to the saved
+  one, drift 0) after its last, each only where that Kiln has the macro.
+  Before, a file's Z offset (or a baby-step) stayed for the next print
+  when the plugin's end ran.
+- **Brush passes:** Kiln's own number or 1-5 (`_NOZZLE_BRUSH PASSES=`,
+  v1.2.2; v1.2.1 brushes its own number).
+- **Prime line:** on/off, length, flow and speed for this print. All four
+  are written before the line and put back to the config's values after
+  it, so nothing stays for the next print. Off still counts as the
+  extruding block after the Z check for the rules.
+- **New start blocks:**
+  - **Check the loaded spools** (first, before any heater): each of the
+    file's tools against the IFS slot it loads now (material family,
+    optionally colour within a tolerance, an empty slot, a slot material
+    that can't extrude at the file's temperature). It stops the print with
+    every problem in the message, and can map the tools first
+    (`IFS_MAP_TOOL`). The 2026-12-01 slug mistake (T0 red PLA mapped to a
+    magenta PETG slot) is a test case.
+  - **Purge box full check** (off unless added): stops the print with
+    "empty the purge box" when the estimated purge since the box was last
+    emptied is over the limit. Moonraker counts each print's purge at the
+    box in the save variable `kiln_seq_purge_mm`; Settings > "I emptied the
+    purge box" (or `KILN_SEQ_PURGE_EMPTIED`) resets it.
+  - **First-layer Z nudge** (±0.20 mm, after the Z check or mesh): this
+    print only, never saved, undone by the end's `_RESTORE_Z_OFFSET`; the
+    page warns when it is negative.
+  - **Nozzle guard off** (a file's own start only): the start doesn't arm
+    the nozzle guard for that file; the page warns.
+- **New blocks for the start and the end:** Shake out the purge box
+  (`_PURGE_BOX_POS`, the colour change's speeds, out along Y first),
+  Chamber light, Sound (`M300` or `PLAY_SOUND EVENT=`), Aux / exhaust fan
+  (`M106 P2`, with the aux-fan plugin).
+- **New end blocks:** Brush the nozzle (hot), Unload the filament (skipped
+  when Happy Hare, AFC or bambufy-compat drive the IFS; a failed unload
+  switches the heaters off through a guard, as zmod-compat's END_PRINT),
+  Cool the bed for part removal (with a time limit, cancellable, part fan
+  and beep optional), Notify (kiln-notify's `NOTIFY`, the macro pack's
+  `KILN_CAMERA_SNAPSHOT`, each only when installed).
+- **Colour change temperature:** the IFS colour change at a set nozzle
+  temperature (`IFS_SWAP TEMP=`). The editor refuses one below
+  `min_extrude_temp` or the file's materials; at run time a slot whose
+  material needs more uses the IFS's own temperature, with a line.
+- **New safety rules** (page and backend, each with a failing test):
+  `check_first`, `nudge_after_probe`, `guard_file`, `end_lowered` (nothing
+  into the purge box before the park lowered the bed), `end_hot` (brush
+  and unload before the nozzle is off), `swap_temp`; warnings
+  `nudge_down` and `end_after_off`.
+- **Estimates** (`constants.py`, not measured: worked out from the
+  macros' moves): shake 1.5 s + 0.5 s a round, unload 35 s, brush 4 s a
+  pass, bed cooling at 1 C a minute up to the set minutes; the prime line
+  uses its length, speed and flow. New learned keys for the set values; a
+  block left at its defaults writes the same mark as before, so learned
+  times stay.
+- The generated file now has one `delayed_gcode` section (the unload's
+  guard) besides its `gcode_macro` sections.
+- A file's tools (material family, colour) are kept with its sequences
+  when it is saved, for its Check the loaded spools block.
+- Tests: generated lines and helper behaviour for every block (also
+  against the Kiln tree under `KILN_OS=`: PRINT_END's order,
+  `_RESTORE_Z_OFFSET` undoing the nudge, `_PRIME_LINE`'s variable names),
+  the rules (Python and page, every new block at every place), the
+  estimates, learned keys, the purge count in Moonraker, the store, the
+  page, and three new klippy batch cases (`emu_klippy_batch.sh`: all
+  pass on a Kiln v1.2.2 and a v1.2.1 tree, with kiln-host's config
+  check).
+
 ## 0.2.5
 
 - **The bed lowers at 20 mm/s at the end of a print** (Discord idea #8),

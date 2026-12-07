@@ -44,7 +44,14 @@ CODES = {
     "purge_box": 6, "brush": 7, "swap": 8, "zcheck": 9, "mesh": 10,
     "prime_line": 11, "dwell": 12, "custom": 13,
     "park_end": 20, "heaters_off": 21, "fan_off": 22, "motors_off": 23,
+    # v0.3.0
+    "check_spools": 14, "z_nudge": 15, "shake": 16, "light": 17,
+    "sound": 18, "aux_fan": 19, "brush_end": 24, "unload": 25,
+    "cool_bed": 26, "notify": 27, "guard_off": 28, "purge_full": 29,
 }
+# Blocks that take no time of their own: marked, never learned
+INSTANT = ("dwell", "custom", "check_spools", "z_nudge", "light", "sound",
+           "aux_fan", "notify", "guard_off", "purge_full")
 NAMES = {v: k for k, v in CODES.items()}
 WAITS = ("none", "reach", "settle", "cool")
 MESH_KINDS = ("centre", "full", "adaptive")
@@ -71,6 +78,54 @@ def park_end_way(p):
             (2 if p.get("where", "position") == "purge_box" else 0))
 
 
+def mark_args(b):
+    """The extra values in a block's mark (_KILN_SEQ_MARK A= Z= W=) for
+    the blocks whose time depends on their settings (key_for); "" for the
+    rest and for a block at its default, so the marks of a sequence
+    saved before v0.3.0 stay the same. heat, soak, swap, mesh, purge_box
+    and park_end write theirs in generate.py."""
+    t, p = b["type"], b["params"]
+    if t in ("brush", "brush_end"):
+        v = p.get("passes", "auto")
+        return "" if v == "auto" else " W=%d" % int(v)
+    if t == "prime_line":
+        length = p.get("length", "auto")
+        speed = p.get("speed", "auto")
+        off = p.get("line", "on") == "off"
+        if length == "auto" and speed == "auto" and not off:
+            return ""
+        return " A=%d Z=%d W=%d" % (0 if length == "auto" else length,
+                                    0 if speed == "auto" else speed,
+                                    1 if off else 0)
+    if t == "shake":
+        return " W=%d" % p["times"]
+    if t == "cool_bed":
+        return " H=heater_bed Z=%d" % p["temp"]
+    return ""
+
+
+def mark_values(b, bed=None):
+    """(A, Z, W) as mark_args writes them for a block, for looking up its
+    learned time before it runs (bed: the bed's temperature when a Cool
+    the bed block starts, the print's bed temperature)."""
+    t, p = b["type"], b["params"]
+    if t in ("brush", "brush_end"):
+        v = p.get("passes", "auto")
+        return 0., 0., 0 if v == "auto" else int(v)
+    if t == "prime_line":
+        length, speed = p.get("length", "auto"), p.get("speed", "auto")
+        return (0. if length == "auto" else float(length),
+                0. if speed == "auto" else float(speed),
+                1 if p.get("line", "on") == "off" else 0)
+    if t == "shake":
+        return 0., 0., int(p["times"])
+    if t == "cool_bed":
+        return float(bed or 0.), float(p["temp"]), 0
+    if t == "park_end":
+        return 0., 0., park_end_way(p)
+    return 0., 0., 0
+
+
 def step(v):
     s = C.LEARN_TEMP_STEP
     return int(round(float(v) / s) * s)
@@ -80,7 +135,7 @@ def key_for(code, a=0., z=0., w=0):
     """The learning key of one block run, or None for blocks whose time is
     exact (a wait of N seconds) or not ours (custom G-code)."""
     name = NAMES.get(int(code))
-    if name is None or name in ("dwell", "custom"):
+    if name is None or name in INSTANT:
         return None
     w = int(w)
     if name in ("heat_bed", "heat_nozzle"):
@@ -98,6 +153,18 @@ def key_for(code, a=0., z=0., w=0):
         return "probe|%s" % (MESH_KINDS[k] if 0 <= k < 3 else "full")
     if name == "purge_box":
         return "purge_box|%d|%d" % (round(float(a)), round(float(z)))
+    if name in ("brush", "brush_end"):
+        # Kiln's own number of passes (auto): the key as before v0.3.0
+        return name if w <= 0 else "%s|%d" % (name, w)
+    if name == "prime_line":
+        if not (a or z or w):
+            return name
+        return "prime_line|%s|%d|%d" % ("off" if w else "on",
+                                        round(float(a)), round(float(z)))
+    if name == "shake":
+        return "shake|%d" % w
+    if name == "cool_bed":
+        return "cool_bed|%d|%d" % (step(a), step(z))
     if name == "park_end" and 0 < w < 4:
         # Bed to the bottom takes far longer than 10 mm down: its own key
         return "park_end|%s|%s" % ("bottom" if w & 1 else "lift",

@@ -283,6 +283,7 @@ class Service:
         self.learned_path = os.path.join(self.dir, "learned.json")
         self.data = store.load(self.store_path)
         self.learned = learn.Learned(self.learned_path)
+        self._purge_start = None
         self.os_api = os_release_api(os_release)
         self._cache = {}
         self._seen_plugins = None
@@ -488,6 +489,11 @@ class Service:
             "tools_blocked": self.tools_blocked(status),
             "limits": limits_from(status),
             "z_mode": z_mode(status),
+            "purge": {"mm": self.purge_count(status),
+                      "limit": self.purge_limit()},
+            # Plugin API 1.18 (Kiln v1.2.2): the brush's PASSES= and the
+            # print end's motion reset; older: ignored (the page says so)
+            "api_118": bool(api and api >= (1, 18)),
             "pause": PAUSE_TEXT,
             "cancel_after": CANCEL_AFTER,
             "notes": [self.data["broken"]] if self.data.get("broken") else [],
@@ -899,6 +905,65 @@ class Service:
         if n:
             self.learned.save()
         return n
+
+    # --- the purge box's count (Purge box full check) -----------------
+    PURGE_VAR = "kiln_seq_purge_mm"
+
+    def purge_limit(self):
+        """The lowest limit of any saved start's Purge box full check
+        (the default's and every file's), None when none has one: then
+        nothing is counted (no save variable written)."""
+        seqs = [(self.data.get("default") or {}).get("start")]
+        for e in (self.data.get("files") or {}).values():
+            seqs.append((e.get("sequences") or {}).get("start"))
+        lim = [b["params"]["limit"] for s in seqs if s
+               for b in s.get("blocks") or [] if b["type"] == "purge_full"]
+        return min(lim) if lim else None
+
+    @classmethod
+    def purge_count(cls, status):
+        sv = (status.get("save_variables") or {}).get("variables") or {}
+        try:
+            return max(0., float(sv.get(cls.PURGE_VAR) or 0.))
+        except (TypeError, ValueError):
+            return 0.
+
+    def purge_print_started(self, filename, status):
+        """Note at the start whether the first colour changes (the nozzle's
+        slot now), for the count at the end (it has changed by then)."""
+        info = self.file_info(filename) if filename else None
+        self._purge_start = (filename, first_change(info, status))
+
+    def purge_count_gcode(self, filename, status, completed):
+        """At a print's end: SAVE_VARIABLE with the count plus this print's
+        estimated purge at the box (the start's Purge at the box blocks and
+        first-colour load; a completed print's colour changes too). The
+        prime line goes on the bed: not counted. None when no saved start
+        has a Purge box full check. An estimate (estimate.py): with the
+        first colour not known it counts a change, so it errs high."""
+        if self.purge_limit() is None:
+            return None
+        info = self.file_info(filename) if filename else None
+        change = None
+        noted = self._purge_start
+        if noted and noted[0] == filename:
+            change = noted[1]
+        self._purge_start = None
+        seqs, _ = store.effective(self.data, filename, self.current(status))
+        ctx = self.ctx(info, status, True if change is None else change)
+        est = estimate.estimate_print(seqs, info, ctx)
+        mm = sum(r["filament"] for r in est["start"]["blocks"]
+                 if r["runs"] and r["type"] in ("purge_box", "swap"))
+        if completed:
+            mm += sum(c["filament"] for c in est["changes"])
+        if mm <= 0:
+            return None
+        return "SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (
+            self.PURGE_VAR, round(self.purge_count(status) + mm))
+
+    @classmethod
+    def purge_reset_gcode(cls):
+        return "SAVE_VARIABLE VARIABLE=%s VALUE=0" % cls.PURGE_VAR
 
     def reset_learned(self):
         self.learned.reset()

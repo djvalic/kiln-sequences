@@ -48,6 +48,30 @@ class Page(unittest.TestCase):
         self.assertIn("park fields before: Lower the bed, Bed down (mm), "
                       "Park at, Park X, Park Y", out)
         self.assertIn("park fields after: Lower the bed, Park at\n", out)
+        # v0.3.0: every new block added and its form opened; Nozzle guard
+        # off only for a file; the purge box count and its reset; what
+        # this Kiln (API 1.13 here) can't do before 1.18
+        for title in ("Check the loaded spools", "Purge box full check",
+                      "First-layer Z nudge", "Nozzle guard off (this file)",
+                      "Shake out the purge box", "Chamber light", "Sound",
+                      "Aux / exhaust fan"):
+            self.assertIn("+ " + title, out.split(
+                "start palette with a file: ")[1].split("\n")[0], title)
+        for title in ("Brush the nozzle (hot)", "Unload the filament",
+                      "Cool the bed for part removal", "Notify",
+                      "Shake out the purge box"):
+            self.assertIn("+ " + title, out.split(
+                "end palette with a file: ")[1].split("\n")[0], title)
+        self.assertNotIn("Nozzle guard off", out.split(
+            "start palette without a file: ")[1].split("\n")[0])
+        self.assertIn("the nozzle guard isn't armed for this file", out)
+        self.assertIn("Kiln's number of passes", out)
+        self.assertIn("I emptied the purge box (reset)", out)
+        self.assertIn("Not counted: no saved print start has a Purge box "
+                      "full check", out)
+        self.assertIn("has no motion reset at the print end and no brush "
+                      "passes", out)
+        self.assertIn("Bed off, wait until at most 35 C", out)
 
     def test_z_mode(self):
         # The start tab names the saved Z mode (KILN_Z_MODE, plugin API

@@ -485,9 +485,12 @@ class Shape(unittest.TestCase):
         self.assertEqual(sorted(files), ["a #1; b%.gcode", "x'y\"z.gcode"])
 
     def test_only_gcode_macros(self):
+        """gcode_macro sections, and one delayed_gcode (the end unload's
+        guard, Klipper's own section, which kiln-host has too): nothing
+        that needs a Python module of its own."""
         cp = gen_cp(use=ALL)
-        for s in cp.sections():
-            self.assertTrue(s.startswith("gcode_macro "), s)
+        other = [s for s in cp.sections() if not s.startswith("gcode_macro ")]
+        self.assertEqual(other, ["delayed_gcode _KILN_SEQ_END_GUARD"])
 
     def test_names_parse_as_one_command(self):
         """Klipper's G-code parser (gcode.py args_r) cuts a command name at
@@ -559,6 +562,74 @@ class Shape(unittest.TestCase):
             "M104 S0", "M140 S0", "M106 S0", "M84 X Y E",
             "_KILN_START_DONE RESET=1"])
 
+    def test_end_motion_reset_and_z_offset(self):
+        """What Kiln's PRINT_END does around its steps (ad5x.cfg): the
+        motion reset (plugin API 1.18) before the park, which here is
+        before the first block, and _RESTORE_Z_OFFSET (drift 0, the saved
+        offset back) after the motors, so after the last block; each only
+        where that Kiln has the macro (v1.2.1 has no _KILN_MOTION_RESET)."""
+        cp = gen_cp()
+        for have in ((), ("_RESTORE_Z_OFFSET",),
+                     ("_KILN_MOTION_RESET", "_RESTORE_Z_OFFSET")):
+            pr = kseq.printer_state(extra=dict(
+                ("gcode_macro " + m, {}) for m in have))
+            lines = kseq.render(cp, "gcode_macro _KILN_SEQ_END_DEFAULT", pr)
+            lines = [x for x in lines if not x.startswith("_KILN_SEQ_MARK")]
+            want = ["M400"] + (["_KILN_MOTION_RESET"] if
+                               "_KILN_MOTION_RESET" in have else []) + [
+                "_KILN_SEQ_PARK_END LIFT=10 X=107.5 Y=215",
+                "M104 S0", "M140 S0", "M106 S0", "M84 X Y E"] + (
+                ["_RESTORE_Z_OFFSET"] if have else []) + [
+                "_KILN_START_DONE RESET=1"]
+            self.assertEqual(lines, want, have)
+        # Every end sequence has them, whatever its blocks
+        d = store.empty()
+        store.set_default(d, "end", {"kind": "end", "blocks": [
+            blocks.block("dwell", seconds=2)]})
+        pr = kseq.printer_state(extra={
+            "gcode_macro _KILN_MOTION_RESET": {},
+            "gcode_macro _RESTORE_Z_OFFSET": {}})
+        lines = [x for x in kseq.render(gen_cp(d),
+                                        "gcode_macro _KILN_SEQ_END_DEFAULT",
+                                        pr)
+                 if not x.startswith("_KILN_SEQ_MARK")]
+        self.assertEqual(lines, ["M400", "_KILN_MOTION_RESET", "G4 P2000",
+                                 "_RESTORE_Z_OFFSET",
+                                 "_KILN_START_DONE RESET=1"])
+
+    def test_end_places_match_kiln(self):
+        """Against Kiln's own PRINT_END (KILN_OS=): _KILN_MOTION_RESET
+        right before the park when that Kiln has it, _RESTORE_Z_OFFSET
+        after the motors off, as the last step before _KILN_START_DONE."""
+        tree = os.environ.get("KILN_OS")
+        if not tree:
+            self.skipTest("KILN_OS not set")
+        with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
+            kiln = kseq.read_cfg(f.read())
+        theirs = kseq.render(kiln, "gcode_macro PRINT_END", {})
+        has_reset = kiln.has_section("gcode_macro _KILN_MOTION_RESET")
+        extra = {"gcode_macro _RESTORE_Z_OFFSET": {}}
+        if has_reset:
+            extra["gcode_macro _KILN_MOTION_RESET"] = {}
+        ours = [x for x in kseq.render(
+            gen_cp(), "gcode_macro _KILN_SEQ_END_DEFAULT",
+            kseq.printer_state(extra=extra))
+            if not x.startswith("_KILN_SEQ_MARK")]
+        park = {"_PARK_END": "PARK", "_KILN_SEQ_PARK_END": "PARK"}
+        theirs = [park.get(x.split()[0], x) for x in theirs]
+        ours = [park.get(x.split()[0], x) for x in ours]
+        if has_reset:
+            self.assertEqual(theirs[theirs.index("PARK") - 1],
+                             "_KILN_MOTION_RESET")
+            self.assertEqual(ours[ours.index("PARK") - 1],
+                             "_KILN_MOTION_RESET")
+        else:
+            self.assertNotIn("_KILN_MOTION_RESET", ours)
+        for seq in (theirs, ours):
+            self.assertEqual(seq[-2:], ["_RESTORE_Z_OFFSET",
+                                        "_KILN_START_DONE RESET=1"])
+            self.assertEqual(seq[-3], "M84 X Y E")
+
 
 # An end as v0.2.3 and before saved it (no lower/where) and its
 # _KILN_SEQ_END_DEFAULT exactly as v0.2.3 wrote it
@@ -566,15 +637,24 @@ OLD_END = {"kind": "end", "settings": {}, "blocks": [
     {"type": "park_end", "when": "always",
      "params": {"lift": 15.0, "x": 100.0, "y": 200.0}},
     {"type": "heaters_off", "when": "always", "params": {"which": "both"}}]}
+# (v0.3.0 adds Kiln's PRINT_END steps around the blocks: the motion reset
+# and _RESTORE_Z_OFFSET, test_end_motion_reset_and_z_offset; the block
+# lines stay as they were)
 OLD_END_MACRO = """[gcode_macro _KILN_SEQ_END_DEFAULT]
 gcode:
   M400
+  {% if 'gcode_macro _KILN_MOTION_RESET' in printer %}
+    _KILN_MOTION_RESET
+  {% endif %}
   _KILN_SEQ_MARK B=100 C=20
   _KILN_SEQ_PARK_END LIFT=15 X=100 Y=200
   _KILN_SEQ_MARK B=101 C=21
   M104 S0
   M140 S0
   _KILN_SEQ_MARK B=199 C=0
+  {% if 'gcode_macro _RESTORE_Z_OFFSET' in printer %}
+    _RESTORE_Z_OFFSET
+  {% endif %}
   _KILN_START_DONE RESET=1
 """
 
@@ -621,7 +701,7 @@ class EndPark(unittest.TestCase):
         return kseq.render(gen_cp(d), "gcode_macro _KILN_SEQ_END_DEFAULT",
                            kseq.printer_state())
 
-    def test_old_saved_end_byte_identical(self):
+    def test_old_saved_end_same_blocks(self):
         d = store.empty()
         d["default"]["end"] = kseq.deep(OLD_END)
         text = generate.generate(d)
@@ -1035,6 +1115,487 @@ class Marks(unittest.TestCase):
         self.mark(cp, pr, "_KILN_SEQ_MARK CLEAR=%d" %
                   pr["gcode_macro _KILN_SEQ_MARK"]["run"])
         self.assertEqual(pr["gcode_macro _KILN_SEQ_MARK"]["log"], [])
+
+
+def start_store(*bl, files=None):
+    """Kiln's default start with these blocks put first (in order), as the
+    default; files: {name: (info, start seq)} saved per file too."""
+    d = store.empty()
+    seq = blocks.kiln_default("start")
+    seq["blocks"][0:0] = list(bl)
+    store.set_default(d, "start", blocks.normalize(seq, "start"))
+    return d
+
+
+def ifs_state(slots, tool_map=None, inserted=None, loaded=None):
+    """printer.* with printer.ifs and printer.ifs_materials: slots
+    {slot: (type, colour)}."""
+    pr = kseq.printer_state(tool_map=tool_map)
+    pr["ifs"]["inserted"] = inserted or [True, True, True, True]
+    pr["ifs"]["loaded_channels"] = loaded or []
+    pr["ifs_materials"] = {"slots": {
+        str(k): {"type": v[0], "color": v[1]} for k, v in slots.items()}}
+    return pr
+
+
+def spools(cp, pr, **params):
+    return kseq.render(cp, "gcode_macro _KILN_SEQ_SPOOLS", pr, params)
+
+
+def end_lines(seq_blocks, pr):
+    d = store.empty()
+    store.set_default(d, "end", {"kind": "end", "blocks": seq_blocks})
+    cp = gen_cp(d)
+    return cp, kseq.render(cp, "gcode_macro _KILN_SEQ_END_DEFAULT", pr)
+
+
+class NewBlocks(unittest.TestCase):
+    """v0.3.0's blocks: what each generates and what its helper does."""
+
+    def start_lines(self, d, pr=None, params=None):
+        cp = gen_cp(d)
+        return cp, kseq.render(cp, "gcode_macro _KILN_SEQ_START_DEFAULT",
+                               pr or kseq.printer_state(), params or PARAMS)
+
+    # Brush passes
+    def test_brush_passes(self):
+        for passes, want in (("auto", "_NOZZLE_BRUSH"),
+                             (3, "_NOZZLE_BRUSH PASSES=3")):
+            d = store.empty()
+            seq = blocks.kiln_default("start")
+            for b in seq["blocks"]:
+                if b["type"] == "brush":
+                    b["params"]["passes"] = passes
+            store.set_default(d, "start", blocks.normalize(seq, "start"))
+            _, lines = self.start_lines(d)
+            self.assertIn(want, lines)
+            self.assertEqual(len([x for x in lines
+                                  if x.startswith("_NOZZLE_BRUSH")]), 1)
+
+    # Prime line
+    def prime(self, **p):
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        for b in seq["blocks"]:
+            if b["type"] == "prime_line":
+                b["params"].update(p)
+        store.set_default(d, "start", blocks.normalize(seq, "start"))
+        return d
+
+    def pl_sets(self, lines):
+        out = [x.split()[2:] for x in lines
+               if x.startswith("SET_GCODE_VARIABLE MACRO=_PRIME_LINE") and
+               "owed" not in x]
+        i = lines.index("_PRIME_LINE")
+        before = [x for x in lines[:i]
+                  if x.startswith("SET_GCODE_VARIABLE MACRO=_PRIME_LINE")
+                  and "owed" not in x]
+        return out, len(before)
+
+    def test_prime_line_default_writes_config(self):
+        """Every option at auto: the config's values, before and after
+        the line (local.cfg's through configfile.settings; the live
+        variables when the config doesn't say)."""
+        pr = kseq.printer_state()
+        pr["configfile"]["settings"]["gcode_macro _prime_line"] = {
+            "variable_prime_line": "1", "variable_length": "45",
+            "variable_flow": "1.1", "variable_speed": "900"}
+        _, lines = self.start_lines(self.prime(), pr)
+        sets, before = self.pl_sets(lines)
+        self.assertEqual(before, 4)
+        self.assertEqual(sets[:4], sets[4:])
+        self.assertEqual(sets[:4], [
+            ["VARIABLE=prime_line", "VALUE=1"],
+            ["VARIABLE=length", "VALUE=45.0"],
+            ["VARIABLE=flow", "VALUE=1.1"],
+            ["VARIABLE=speed", "VALUE=900.0"]])
+        # No config values: the variables now, else Kiln's defaults
+        pr = kseq.printer_state()
+        pr["gcode_macro _PRIME_LINE"].update(length=70, speed=500)
+        _, lines = self.start_lines(self.prime(), pr)
+        sets, _ = self.pl_sets(lines)
+        self.assertEqual(sets[:4], [
+            ["VARIABLE=prime_line", "VALUE=1"],
+            ["VARIABLE=length", "VALUE=70.0"],
+            ["VARIABLE=flow", "VALUE=1.0"],
+            ["VARIABLE=speed", "VALUE=500.0"]])
+
+    def test_prime_line_values_and_off(self):
+        pr = kseq.printer_state()
+        _, lines = self.start_lines(self.prime(length=100, flow=1.2,
+                                               speed=1200), pr)
+        sets, _ = self.pl_sets(lines)
+        self.assertEqual(sets[:4], [
+            ["VARIABLE=prime_line", "VALUE=1"],
+            ["VARIABLE=length", "VALUE=100.0"],
+            ["VARIABLE=flow", "VALUE=1.2"],
+            ["VARIABLE=speed", "VALUE=1200.0"]])
+        # put back after the line: nothing stays for the next print
+        self.assertEqual(sets[4:], [
+            ["VARIABLE=prime_line", "VALUE=1"],
+            ["VARIABLE=length", "VALUE=60.0"],
+            ["VARIABLE=flow", "VALUE=1.0"],
+            ["VARIABLE=speed", "VALUE=600.0"]])
+        _, lines = self.start_lines(self.prime(line="off"), pr)
+        sets, _ = self.pl_sets(lines)
+        self.assertEqual(sets[0], ["VARIABLE=prime_line", "VALUE=0"])
+        self.assertEqual(sets[4], ["VARIABLE=prime_line", "VALUE=1"])
+        self.assertIn("_PRIME_LINE", lines)   # still owes the retract back
+
+    def test_prime_line_against_kiln(self):
+        """_PRIME_LINE of the Kiln under KILN_OS reads the variables the
+        start writes (no new names)."""
+        tree = os.environ.get("KILN_OS")
+        if not tree:
+            self.skipTest("KILN_OS not set")
+        with open(os.path.join(tree, "klipper", "macros",
+                               "prime_line.cfg")) as f:
+            pl = kseq.read_cfg(f.read())
+        v = kseq.macro_vars(pl, "gcode_macro _PRIME_LINE")
+        for name in generate.PRIME_LINE_VARS + ("owed",):
+            self.assertIn(name, v)
+
+    # Check the loaded spools
+    def test_spools_slug_mistake(self):
+        """The 2026-12-01 slug run: file T0 red PLA, T0 mapped to slot 1,
+        which held magenta PETG. Stopped, before any heater."""
+        name = "slug.gcode"
+        info = {"size": 10, "fingerprint": "x", "tools_used": [0],
+                "types": ["PLA"], "colors": ["#FF0000"]}
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        seq["blocks"].insert(0, blocks.block("check_spools"))
+        store.set_file(d, name, info, "start", seq)
+        cp = gen_cp(d)
+        sec = "gcode_macro _KILN_SEQ_START_" + generate.file_id(name)
+        body = kseq.render(cp, sec, kseq.printer_state(), PARAMS)
+        i = [j for j, x in enumerate(body)
+             if x.startswith("_KILN_SEQ_SPOOLS")][0]
+        heat = ("M104", "M109", "M140", "M190", "_PRINT_START_WAIT",
+                "_KILN_SEQ_TO_BOX", "G1", "G28", "_PRINT_START_TOOL")
+        self.assertFalse([x for x in body[:i] if x.startswith(heat)])
+        self.assertEqual(body[i], "_KILN_SEQ_SPOOLS TOOL=0 NOZZLE=220.0 "
+                         "TOL=100 COLOUR=1 EXPECT=0:PLA:FF0000")
+        args = dict(x.split("=", 1) for x in body[i].split()[1:])
+        pr = ifs_state({1: ("PETG", "FF00FF"), 2: ("PLA", "FF0000")})
+        with self.assertRaises(kseq.MacroError) as cm:
+            spools(cp, pr, **args)
+        msg = str(cm.exception)
+        self.assertIn("T0 wants PLA, slot 1 has PETG", msg)
+        self.assertIn("T0 wants colour FF0000, slot 1 has FF00FF", msg)
+        # Mapped to the right slot: passes
+        pr = ifs_state({1: ("PETG", "FF00FF"), 2: ("PLA", "EE1010")},
+                       tool_map={"0": 2, "1": 1, "2": 3, "3": 4})
+        out = spools(cp, pr, **args)
+        self.assertTrue(out[-1].startswith(
+            'RESPOND MSG="Kiln Sequences: spools checked'), out)
+        # Colour off: only the material
+        pr = ifs_state({1: ("PLA Matte", "0000FF")})
+        args0 = dict(args, COLOUR="0")
+        self.assertTrue(spools(cp, pr, **args0)[-1].endswith(
+            '(1 tool(s))"'))
+        with self.assertRaises(kseq.MacroError):
+            spools(cp, pr, **args)
+
+    def test_spools_default_first_tool(self):
+        cp = gen_cp(start_store(blocks.block("check_spools")))
+        # empty slot
+        pr = ifs_state({1: ("PLA", "FF0000")},
+                       inserted=[False, True, True, True])
+        with self.assertRaises(kseq.MacroError) as cm:
+            spools(cp, pr, TOOL=0, NOZZLE=220, TOL=100, COLOUR=1)
+        self.assertIn("slot 1, which is empty", str(cm.exception))
+        # loaded in the head (no runout sensor reading): not empty
+        pr = ifs_state({1: ("PLA", "FF0000")},
+                       inserted=[False, True, True, True], loaded=[1])
+        spools(cp, pr, TOOL=0, NOZZLE=220, TOL=100, COLOUR=1)
+        # PETG in the slot, the file prints at 200 C
+        pr = ifs_state({1: ("PETG", "FF0000")})
+        with self.assertRaises(kseq.MacroError) as cm:
+            spools(cp, pr, TOOL=0, NOZZLE=200, TOL=100, COLOUR=1)
+        self.assertIn("needs at least 210 C", str(cm.exception))
+        # no material set: a note, not a stop
+        pr = ifs_state({1: ("", "")})
+        out = spools(cp, pr, TOOL=0, NOZZLE=200, TOL=100, COLOUR=1,
+                     EXPECT="0:PLA:FF0000")
+        self.assertIn("no material set", out[0])
+        # no IFS module
+        pr = kseq.printer_state()
+        del pr["ifs"]
+        self.assertIn("spools not checked", spools(cp, pr, TOOL=0)[0])
+
+    def test_spools_family_jinja_matches_python(self):
+        """The macro's family test is ifslane.family."""
+        from kiln_sequences_lib import ifslane
+        env = kseq.jinja_env()
+        tmpl = env.from_string("\n".join(
+            [generate.FAMILIES_JINJA] + generate.family_jinja("t", "f") +
+            ["{f}"]))
+        for t in ("PLA", "pla+", "PETG-CF", "PET", "PA6-CF", "Tough PLA",
+                  "ABS_GF", "HIPS", "PCTG", "silk", "", "PLA PETG",
+                  "TPU 95A", "PVA", "ASA-Aero", "Generic PLA Basic"):
+            self.assertEqual(tmpl.render(t=t).strip(), ifslane.family(t), t)
+
+    def test_spools_map_tools(self):
+        """Mapping in the Check block: a wrapper maps first, then the
+        start (rendered after the map, so it reads the new tool map)."""
+        d = start_store(blocks.block("check_spools", t0=3, t2=1))
+        cp = gen_cp(d)
+        wrap = kseq.render(cp, "gcode_macro _KILN_SEQ_START_DEFAULT",
+                           kseq.printer_state(), PARAMS)
+        self.assertEqual(wrap[:2], ["IFS_MAP_TOOL TOOL=0 SLOT=3",
+                                    "IFS_MAP_TOOL TOOL=2 SLOT=1"])
+        self.assertTrue(wrap[2].startswith("_KILN_SEQ_START_DEFAULT_RUN"))
+        self.assertIn("TOOL=0", wrap[2])
+        self.assertTrue(cp.has_section("gcode_macro _KILN_SEQ_START_DEFAULT_RUN"))
+        pr = kseq.printer_state()
+        del pr["ifs"]
+        self.assertEqual(len(kseq.render(
+            cp, "gcode_macro _KILN_SEQ_START_DEFAULT", pr, PARAMS)), 1)
+
+    # Purge box full
+    def test_purge_full(self):
+        cp = gen_cp(start_store(blocks.block("purge_full", limit=500)))
+        _, lines = self.start_lines(start_store(
+            blocks.block("purge_full", limit=500)))
+        self.assertIn("_KILN_SEQ_PURGE_CHECK LIMIT=500", lines)
+        pr = kseq.printer_state()
+        pr["save_variables"]["variables"]["kiln_seq_purge_mm"] = 300.0
+        self.assertIn("300 of 500", kseq.render(
+            cp, "gcode_macro _KILN_SEQ_PURGE_CHECK", pr, {"LIMIT": 500})[0])
+        pr["save_variables"]["variables"]["kiln_seq_purge_mm"] = 501.0
+        with self.assertRaises(kseq.MacroError) as cm:
+            kseq.render(cp, "gcode_macro _KILN_SEQ_PURGE_CHECK", pr,
+                        {"LIMIT": 500})
+        self.assertIn("empty the purge box", str(cm.exception))
+        self.assertEqual(kseq.render(
+            cp, "gcode_macro KILN_SEQ_PURGE_EMPTIED", pr)[0],
+            "SAVE_VARIABLE VARIABLE=kiln_seq_purge_mm VALUE=0")
+
+    # First-layer Z nudge
+    def test_z_nudge(self):
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        i = [j for j, b in enumerate(seq["blocks"])
+             if b["type"] == "prime_line"][0]
+        seq["blocks"].insert(i, blocks.block("z_nudge", mm=-0.05))
+        store.set_default(d, "start", blocks.normalize(seq, "start"))
+        cp, lines = self.start_lines(d)
+        self.assertIn("_KILN_SEQ_Z_NUDGE MM=-0.05", lines)
+        pr = kseq.printer_state(extra={
+            "gcode_macro _CHECK_Z_APPLY": {"drift": 0.02}})
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_Z_NUDGE", pr,
+                          {"MM": -0.05})
+        self.assertEqual(out[0], "_SET_GCODE_OFFSET Z_ADJUST=-0.05")
+        self.assertTrue(out[1].startswith(
+            "SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY VARIABLE=drift VALUE="))
+        self.assertAlmostEqual(float(out[1].split("=")[-1]), -0.03)
+        # clamped to 0.20 even if a hand edit says more
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_Z_NUDGE", pr,
+                          {"MM": 0.5})
+        self.assertEqual(out[0], "_SET_GCODE_OFFSET Z_ADJUST=0.2")
+        self.assertEqual(kseq.render(cp, "gcode_macro _KILN_SEQ_Z_NUDGE",
+                                     pr, {"MM": 0}), [])
+
+    def test_z_nudge_undone_by_restore(self):
+        """Kiln's _RESTORE_Z_OFFSET (KILN_OS) sets the drift to 0 and the
+        offset back to the saved one: the nudge is gone."""
+        tree = os.environ.get("KILN_OS")
+        if not tree:
+            self.skipTest("KILN_OS not set")
+        with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
+            kiln = kseq.read_cfg(f.read())
+        pr = kseq.printer_state(extra={
+            "gcode_macro _CHECK_Z_APPLY": {"drift": -0.05},
+            "gcode_macro _AD5X_UNIT": {"z_offset": 0.0},
+            "gcode_macro SET_GCODE_OFFSET": {"min_z": -1.0, "max_z": 1.0}})
+        pr["save_variables"]["variables"]["zoffset"] = {"z": 0.1}
+        out = kseq.render(kiln, "gcode_macro _RESTORE_Z_OFFSET", pr)
+        self.assertEqual(out, [
+            "SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY VARIABLE=drift VALUE=0",
+            "_SET_GCODE_OFFSET Z=0.1"])
+
+    # Nozzle guard off
+    def test_guard_off(self):
+        name = "big.gcode"
+        d = store.empty()
+        seq = blocks.kiln_default("start")
+        seq["blocks"].insert(0, blocks.block("guard_off"))
+        store.set_file(d, name, {"size": 1, "fingerprint": "f"}, "start",
+                       seq)
+        cp = gen_cp(d)
+        pr = kseq.printer_state(extra={"ad5x_nozzle_guard": {}})
+        own = kseq.render(cp, "gcode_macro _KILN_SEQ_START_" +
+                          generate.file_id(name), pr, PARAMS)
+        self.assertNotIn("NOZZLE_GUARD ARM=1", own)
+        self.assertTrue(any("nozzle guard not armed" in x for x in own))
+        dflt = kseq.render(cp, "gcode_macro _KILN_SEQ_START_DEFAULT", pr,
+                           PARAMS)
+        self.assertIn("NOZZLE_GUARD ARM=1", dflt)
+
+    # Shake out the purge box
+    def test_shake(self):
+        cp = gen_cp(start_store())
+        for dy, y_in in ((0.0, 220.0), (-3.0, 160.0)):
+            pr = park_state(dy=dy)
+            pr["toolhead"]["position"]["y"] = y_in + dy
+            out = kseq.render(cp, "gcode_macro _KILN_SEQ_SHAKE", pr,
+                              {"N": 2})
+            front = 220 + dy
+            self.assertEqual(out, [
+                "G90", "G1 Y%s F12000" % front, "G1 X52.5 F12000",
+                "G1 Y%s F3000" % (229 + dy), "G1 Y%s F12000" % front,
+                "G1 Y%s F3000" % (229 + dy), "G1 Y%s F12000" % front,
+                "M400"])
+        # In the box (Y past its front): out along Y first, slowly
+        pr = park_state()
+        pr["toolhead"]["position"]["y"] = 228.0
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_SHAKE", pr, {"N": 1})
+        self.assertEqual(out[1:3], ["G1 Y220.0 F3000", "G1 X52.5 F12000"])
+        # Not homed or no box position: no move
+        for pr in (park_state(homed=""), park_state(box=False)):
+            out = kseq.render(cp, "gcode_macro _KILN_SEQ_SHAKE", pr, {"N": 1})
+            self.assertEqual(len(out), 1)
+            self.assertTrue(out[0].startswith("RESPOND"))
+
+    # Shared simple blocks
+    def test_light_sound_fan(self):
+        seqb = [blocks.block("light", brightness=40),
+                blocks.block("sound", sound="complete"),
+                blocks.block("sound", sound="beep"),
+                blocks.block("aux_fan", speed=50)]
+        none = kseq.printer_state()
+        have = kseq.printer_state(extra={
+            "led chamber_led": {}, "ad5x_sound": {},
+            "fan_generic chamber_fan": {}})
+        _, out = end_lines(seqb, have)
+        out = [x for x in out if not x.startswith("_KILN_SEQ_MARK")]
+        self.assertEqual(out[1:5], ["SET_LED LED=chamber_led WHITE=0.4",
+                                    "PLAY_SOUND EVENT=complete", "M300",
+                                    "M106 P2 S128"])
+        _, out = end_lines(seqb, none)
+        out = [x for x in out if not x.startswith("_KILN_SEQ_MARK")]
+        self.assertEqual(out[1], 'RESPOND MSG="Kiln Sequences: no aux fan '
+                         '(fan_generic chamber_fan, the aux-fan plugin): '
+                         'skipped"')
+        self.assertEqual(len(out), 3)
+
+    # End blocks
+    def test_end_brush_unload_cool_notify(self):
+        e = blocks.kiln_default("end")["blocks"]
+        seqb = [e[0], blocks.block("brush_end", passes=2),
+                blocks.block("unload"), e[1],
+                blocks.block("cool_bed", temp=30, minutes=10),
+                blocks.block("notify", message="Done", photo="yes",
+                             snapshot="yes")] + e[2:]
+        pr = kseq.printer_state(extra={
+            "gcode_macro NOTIFY": {}, "gcode_macro KILN_CAMERA_SNAPSHOT": {},
+            "ad5x_sound": {},
+            "print_stats": {"state": "printing", "filename": "a\"b;c.gcode"}})
+        cp, out = end_lines(seqb, pr)
+        out = [x for x in out if not x.startswith("_KILN_SEQ_MARK")]
+        self.assertEqual(out[2:5], ["_KILN_SEQ_END_BRUSH PASSES=2",
+                                    "_KILN_SEQ_UNLOAD", "M104 S0"])
+        i = out.index("_KILN_SEQ_COOL MAXIMUM=30 MINUTES=10")
+        self.assertEqual(out[i - 2:i], ["M140 S0", "M106 S255"])
+        self.assertEqual(out[i + 1:i + 3], ["M106 S0", "M300"])
+        self.assertIn('NOTIFY MSG="Done: abc.gcode" PHOTO=1', out)
+        self.assertIn("KILN_CAMERA_SNAPSHOT", out)
+
+    def test_end_brush_helper(self):
+        cp = gen_cp()
+        pr = park_state()
+        pr["gcode_macro _NOZZLE_BRUSH"] = {}
+        self.assertEqual(kseq.render(cp, "gcode_macro _KILN_SEQ_END_BRUSH",
+                                     pr, {"PASSES": 3}),
+                         ["_NOZZLE_BRUSH PASSES=3"])
+        self.assertEqual(kseq.render(cp, "gcode_macro _KILN_SEQ_END_BRUSH",
+                                     pr), ["_NOZZLE_BRUSH"])
+
+    def test_unload_helper(self):
+        cp = gen_cp()
+        pr = park_state()
+        lines = kseq.render(cp, "gcode_macro _KILN_SEQ_UNLOAD", pr)
+        self.assertEqual(lines, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_SEQ_END_GUARD_CHECK "
+            "VARIABLE=armed VALUE=1",
+            "UPDATE_DELAYED_GCODE ID=_KILN_SEQ_END_GUARD DURATION=1",
+            "IFS_UNLOAD",
+            "SET_GCODE_VARIABLE MACRO=_KILN_SEQ_END_GUARD_CHECK "
+            "VARIABLE=armed VALUE=0",
+            "UPDATE_DELAYED_GCODE ID=_KILN_SEQ_END_GUARD DURATION=0"])
+        skips = []
+        p = park_state()
+        p["ad5x_plugins"] = {"ifs_owner": "happy_hare"}
+        skips.append((p, "happy_hare drives the IFS"))
+        p = park_state()
+        p["gcode_macro _NOPOOP_T"] = {}
+        skips.append((p, "bambufy-compat"))
+        p = park_state()
+        p["ifs"]["channel"] = 0
+        skips.append((p, "nothing loaded"))
+        p = park_state()
+        del p["ifs"]
+        skips.append((p, "no IFS module"))
+        skips.append((park_state(homed=""), "not homed"))
+        for p, why in skips:
+            out = kseq.render(cp, "gcode_macro _KILN_SEQ_UNLOAD", p)
+            self.assertEqual(len(out), 1, why)
+            self.assertIn(why, out[0])
+        # The guard: after a failed unload (armed 1) heaters and fan off
+        self.assertIn("gcode", cp.options("delayed_gcode _KILN_SEQ_END_GUARD"))
+        self.assertEqual(kseq.render(
+            cp, "delayed_gcode _KILN_SEQ_END_GUARD", p),
+            ["_KILN_SEQ_END_GUARD_CHECK"])
+        armed = kseq.render(cp, "gcode_macro _KILN_SEQ_END_GUARD_CHECK", p,
+                            variables={"armed": 1})
+        self.assertEqual(armed[1:3], ["TURN_OFF_HEATERS", "M106 S0"])
+        self.assertEqual(kseq.render(
+            cp, "gcode_macro _KILN_SEQ_END_GUARD_CHECK", p), [])
+
+    def test_cool_helper(self):
+        cp = gen_cp()
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_COOL", {},
+                          {"MAXIMUM": 35, "MINUTES": 2})
+        self.assertEqual(len([x for x in out if x.startswith(
+            "_KILN_SEQ_COOL_STEP")]), 25)
+        pr = kseq.printer_state()
+        pr["heater_bed"]["temperature"] = 50.0
+        self.assertEqual(kseq.render(cp, "gcode_macro _KILN_SEQ_COOL_STEP",
+                                     pr, {"MAXIMUM": 35}), ["G4 P5000"])
+        pr["heater_bed"]["temperature"] = 30.0
+        self.assertEqual(kseq.render(cp, "gcode_macro _KILN_SEQ_COOL_STEP",
+                                     pr, {"MAXIMUM": 35}), [])
+        pr["ad5x_soak"]["cancel"] = True
+        with self.assertRaises(kseq.MacroError):
+            kseq.render(cp, "gcode_macro _KILN_SEQ_COOL_STEP", pr,
+                        {"MAXIMUM": 35})
+
+    # Colour change temperature
+    def test_swap_temp(self):
+        d = store.empty()
+        store.set_default(d, "swap", {"kind": "swap", "blocks": [
+            blocks.block("ifs_swap", temp=230)]})
+        d["use"]["swap"] = True
+        cp = gen_cp(d)
+        v = kseq.macro_vars(cp, "gcode_macro _KILN_SEQ_FILES")
+        self.assertEqual(v["swap_temp"], 230)
+        pr = kseq.printer_state(extra={"gcode_macro _KILN_SEQ_FILES": v})
+        pr["ifs_materials"] = {"slots": {"1": {"type": "PLA"},
+                                         "2": {"type": "PA6-CF"}}}
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_SWAP", pr, {"TOOL": 0})
+        self.assertTrue(out[-1].startswith("IFS_SWAP CHANNEL=1"), out)
+        self.assertTrue(out[-1].endswith(" TEMP=230"), out)
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_SWAP", pr, {"TOOL": 1})
+        self.assertTrue(out[0].startswith("RESPOND TYPE=error"), out)
+        self.assertNotIn("TEMP=", out[-1])
+        # No set temperature: no TEMP=, no variable
+        cp = gen_cp()
+        self.assertNotIn("variable_swap_temp", generate.generate(store.empty()))
+        out = kseq.render(cp, "gcode_macro _KILN_SEQ_SWAP", kseq.printer_state(
+            extra={"gcode_macro _KILN_SEQ_FILES": kseq.macro_vars(
+                cp, "gcode_macro _KILN_SEQ_FILES")}), {"TOOL": 0})
+        self.assertNotIn("TEMP=", out[-1])
 
 
 if __name__ == "__main__":

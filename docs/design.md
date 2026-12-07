@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.2.4)
+# Kiln Sequences: design (v0.3.0)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -252,7 +252,10 @@ Start blocks:
   per degree; max; points.
 - **Park in the purge box:** Z.
 - **Purge at the box:** length, speed.
-- **Brush the nozzle.**
+- **Brush the nozzle:** passes `auto` (Kiln's own: its
+  `variable_material_passes`, else 1) or 1-5 (`_NOZZLE_BRUSH PASSES=`,
+  plugin API 1.18; an older `_NOZZLE_BRUSH` takes no parameters and
+  brushes its own number, and the page says so).
 - **Colour change (first colour):** flush. It runs only when the first
   colour changes (whatever its `when`): `_PRINT_START_TOOL CHANNEL=<the
   tool map's slot>`, as v1.2's start, so a `_PRINT_START_TOOL` of the
@@ -271,7 +274,8 @@ Start blocks:
   mode" below).
 - **Bed mesh:** auto (Kiln's choice: the file's `LEVEL=`, else the saved
   Z mode) / adaptive / full (that area, whatever the mode).
-- **Prime line.**
+- **Prime line:** on/off, length, flow, speed (each auto = Kiln's,
+  v0.3.0; see "v0.3.0 blocks").
 - **Wait:** seconds.
 - **Custom G-code:** advanced only. Plain commands, at most 20 lines.
   `{ } % # ; [ ] \ "` are refused, and so are commands that restart,
@@ -282,7 +286,132 @@ round; rounds auto/1/2/3; at the box auto/purge/prime). Splitting it into
 its steps is a later item.
 
 **End blocks:** Retract/lift/park (lower, lift, where, X, Y), Heaters
-off, Part fan off, Motors off, Wait, Custom.
+off, Part fan off, Motors off, Wait, Custom, and from v0.3.0 Brush (hot),
+Unload, Shake out the purge box, Cool the bed, Notify, Chamber light,
+Sound, Aux fan.
+
+### v0.3.0 blocks
+
+Every one is plain G-code and Jinja (`HELPERS` / `SPOOLS_HELPER` in
+`generate.py`), and anything that calls another plugin or a newer Kiln
+is behind an `in printer` check, so it is skipped on Kiln v1.2.1 (plugin
+API 1.17) or without that plugin.
+
+| Block | Kinds | Generates (one example) |
+|---|---|---|
+| Brush passes | start, end | `_NOZZLE_BRUSH PASSES=3` (1.18; nothing added for auto) |
+| Prime line options | start | inside the `_PRIME_LINE` guard: `SET_GCODE_VARIABLE MACRO=_PRIME_LINE VARIABLE=length VALUE=100.0` (and prime_line, flow, speed), `_PRIME_LINE`, then the same four back at the config's values |
+| Check the loaded spools | start | `_KILN_SEQ_SPOOLS TOOL={tool} NOZZLE={nozzle} TOL=100 COLOUR=1 EXPECT=0:PLA:FF0000` |
+| Purge box full check | start | `_KILN_SEQ_PURGE_CHECK LIMIT=2000` |
+| First-layer Z nudge | start | `_KILN_SEQ_Z_NUDGE MM=-0.05` |
+| Nozzle guard off | start (a file's only) | `RESPOND MSG="Kiln Sequences: this print runs without the nozzle guard ..."`, and the epilogue leaves `NOZZLE_GUARD ARM=1` out |
+| Shake out the purge box | start, end | `_KILN_SEQ_SHAKE N=3` |
+| Chamber light | start, end | `SET_LED LED=chamber_led WHITE=0.5` (if `led chamber_led`) |
+| Sound | start, end | `M300` or `PLAY_SOUND EVENT=complete` (if `ad5x_sound`) |
+| Aux fan | start, end | `M106 P2 S102` (if `fan_generic chamber_fan`, plugin API 1.15; else a line) |
+| Brush (hot) | end | `_KILN_SEQ_END_BRUSH PASSES=2` |
+| Unload | end | `_KILN_SEQ_UNLOAD` |
+| Cool the bed | end | `M140 S0`, `M106 S255`, `_KILN_SEQ_COOL MAXIMUM=35 MINUTES=20`, `M106 S0`, `M300` |
+| Notify | end | `NOTIFY MSG="Print finished: {file}" PHOTO=1` (if kiln-notify's `NOTIFY`), `KILN_CAMERA_SNAPSHOT` (if the macro pack's) |
+| Colour change temperature | swap | `IFS_SWAP CHANNEL=2 ... TEMP=230` from `_KILN_SEQ_SWAP` |
+
+Details:
+
+- **The print end, as Kiln's PRINT_END around the blocks** (ad5x.cfg:
+  M400, heaters, fan, `_KILN_MOTION_RESET`, `_PARK_END`, M84,
+  `_RESTORE_Z_OFFSET`, `_KILN_START_DONE RESET=1`): every generated end
+  runs `_KILN_MOTION_RESET` (1.18) right after M400, before the first
+  block (the first that may move), and `_RESTORE_Z_OFFSET` after the
+  last block and the done mark, before `_KILN_START_DONE RESET=1`. Each
+  only when that Kiln has the macro. Up to v0.2.5 the plugin's end left
+  a file's Z offset (and, on 1.18, the speed and flow factors) for the
+  next print.
+- **Prime line:** the values are written before every line and put back
+  after it, so nothing of this print stays for the next (Kiln's own
+  start or another sequence). The config's values come from
+  `printer.configfile.settings['gcode_macro _prime_line']` (local.cfg
+  merged), else the variables at the start, else Kiln's defaults. Off
+  writes `prime_line 0`: `_PRIME_LINE` then draws nothing, the start's
+  end still pushes the owed retraction back, and a slicer's
+  `LINE_PURGE` draws its own (Kiln's rule for `prime_line: 0`). Off still
+  counts as an extruding block after the probe for the rules. The
+  estimate uses the length, speed and flow.
+- **Check the loaded spools** comes first, before any heater (rule
+  `check_first`). The file's tools (`store.filaments`: tool, material
+  family, colour, kept with its sequences at save time) are baked into a
+  file's start as `EXPECT=`; the default checks only the first tool's
+  slot (the file's types aren't in `printer.ifs`). For each tool the
+  slot from `printer.ifs.tool_map`: it must not be empty (`inserted`, or
+  loaded in the head), its `ifs_materials` type must be the family
+  (`ifslane.family` ported to Jinja and tested equal), and with colour
+  on its colour within TOL (RGB distance, 0-441). The first tool's slot's
+  material must extrude at the file's temperature. A slot with no
+  material set is a line, not a stop. Anything wrong:
+  `action_raise_error` with every problem. **Map tools first:** t0-t3
+  other than keep make the start two macros: the named one runs the
+  `IFS_MAP_TOOL` lines and then `<name>_RUN {rawparams}`, which is the
+  start; it reads the tool map when it is rendered, after the map (a
+  macro reads `printer` once).
+- **Purge box full check:** `_KILN_SEQ_PURGE_CHECK` reads the save
+  variable `kiln_seq_purge_mm`; over the limit it stops with "empty the
+  purge box". Moonraker adds each print's estimated purge at the box
+  when a print ends (`service.purge_count_gcode`: the start's purge and
+  first-colour load, a completed print's colour changes, not the prime
+  line; whether the first colour changed is noted at the start), only
+  while a saved start has the check. Reset: Settings > I emptied the
+  purge box (`POST /purge {action: reset}`), or `KILN_SEQ_PURGE_EMPTIED`.
+  It is not reset after a check passes: a passing check only says the
+  box isn't full yet.
+- **First-layer Z nudge:** after a Z check or mesh (rule
+  `nudge_after_probe`); `_SET_GCODE_OFFSET Z_ADJUST=<mm>` (the renamed
+  base command, plugin API 1.13: not saved) and the same mm added to
+  `_CHECK_Z_APPLY`'s `drift`, so a `SET_GCODE_OFFSET Z=` during the print
+  saves the offset without it (Kiln saves Z= minus drift; a baby-step
+  `Z_ADJUST=` during a print moves the saved offset by the step only).
+  Clamped to ±0.20 in the macro too. The end's `_RESTORE_Z_OFFSET` sets
+  the drift to 0 and the saved offset back (tested against Kiln's
+  macro). Note: Kiln's plugin API documents the drift as "set to 0"; the
+  nudge adds to it, as asked. A probe after the nudge would replace it.
+- **Shake out the purge box:** from `_PURGE_BOX_POS` (x, y, dy, never a
+  fixed 229): out along Y first when the head is already in the box (at
+  F3000), to the box's X at Y 220+dy, then N times `G1 Y{box.y} F3000` /
+  `G1 Y{220+dy} F12000` (ifs.cfg purge_gcode's speeds; its literal
+  `Y220` is 220+dy here, as `_PURGE_BOX` and `_PURGE_WIPE` use, so a
+  negative dy doesn't start behind the box), M400. Not homed or no
+  `_PURGE_BOX_POS`: a line, no move.
+- **Brush (hot) at the end:** Kiln's `_NOZZLE_BRUSH`, which enters along
+  Y (to Y 220+dy, X, then into the box) and leaves along Y (Discord report
+  #7). After a park that lowered the bed (`end_lowered`), before the
+  nozzle is off (`end_hot`).
+- **Unload:** `IFS_UNLOAD` (ifs.py allows it during a print; it lifts,
+  cuts at the front, unloads at the box, goes back). Skipped with a line
+  without Kiln's IFS module, with an `ifs_owner` (Happy Hare, AFC), with
+  bambufy-compat (`_NOPOOP_T`), nothing loaded, the tube blocked or not
+  homed. **A failed unload** ends the end there, before its Heaters off:
+  a guard is armed first (as zmod-compat's END_PRINT): the check macro's
+  `armed` 1 and `UPDATE_DELAYED_GCODE ID=_KILN_SEQ_END_GUARD DURATION=1`;
+  after a good unload armed 0 and the timer off. When it fires after a
+  failure, `_KILN_SEQ_END_GUARD_CHECK` (rendered when it runs) switches
+  the heaters and the part fan off. This `delayed_gcode` is the one
+  generated section that isn't a `gcode_macro`; Klipper and kiln-host
+  both have it.
+- **Cool the bed:** bed off, optional part fan, then `_KILN_SEQ_COOL`:
+  12 × minutes steps of `_KILN_SEQ_COOL_STEP` (each reads the bed and
+  waits 5 s while it is above the temperature) and a last step that says
+  where it got. `_PRINT_START_WAIT` has no time limit, so it isn't used. A
+  cancel (`ad5x_soak.cancel`) raises "bed cooling cancelled". Then M300
+  when chosen.
+- **Notify:** text (60 characters, no quotes, braces, `%`, `#`, `;` or
+  backslash) and optionally the file name (`print_stats.filename` with
+  `"`, `;`, `\` removed); `PHOTO=` only when set (else kiln-notify's own
+  setting).
+- **Colour change temperature:** kept in the files map (`temp`) and
+  `_KILN_SEQ_FILES.swap_temp`, not in the swap's arguments:
+  `_KILN_SEQ_SWAP` passes `TEMP=` only when the slot's material
+  (`ifs_materials`) can be pushed at it, else the IFS's own temperature
+  and an error line (stopping a print mid-way would be worse). The
+  editor refuses a temperature below `min_extrude_temp` or any of the
+  file's materials (`swap_temp`).
 
 ### End park (v0.2.4)
 
@@ -460,7 +589,9 @@ backups include them:
 - `kiln-sequences/sequences.json`: the store, `{"version": 1,
   "generation", "advanced", "use": {start, swap, end}, "default": {start,
   swap, end}, "files": {name: {size, fingerprint, slicer, saved,
-  sequences: {...}}}}`.
+  filaments?, sequences: {...}}}}`. `filaments` (v0.3.0): the file's
+  tools at save time, `[[tool, family, colour], ...]`, for its Check the
+  loaded spools block.
   - A null default means Kiln's, so a plugin update brings Kiln's newer
     default to everyone who never changed theirs.
   - If the file can't be read, it is kept as `.broken-<time>` and a
@@ -471,6 +602,9 @@ backups include them:
 - `kiln-sequences/sequences.cfg`: generated. It is written atomically,
   before the store, and every saved sequence is checked again first.
 - `.theme/navi.json`: Mainsail's custom navigation (our entry only).
+- Klipper's save variable `kiln_seq_purge_mm` (v0.3.0): the purge box
+  count, written by Moonraker at a print's end and by the reset, only
+  while a saved start has a Purge box full check.
 
 **Modes** (`store.write_atomic`, `store.make_readable`). Kiln's rule for
 the config folder is that klipper and www-data can read its files (umask
@@ -501,6 +635,11 @@ a login, since they are static.
 | POST | `/server/kiln_sequences/map_tool` | `tool, slot` | sends `IFS_MAP_TOOL`; refused during a print |
 | POST | `/server/kiln_sequences/menu` | `action: add\|remove` | Mainsail entry |
 | POST | `/server/kiln_sequences/learned` | `action: reset` | learned times forgotten |
+| POST | `/server/kiln_sequences/purge` | `action: reset` | sends `SAVE_VARIABLE VARIABLE=kiln_seq_purge_mm VALUE=0` |
+
+`state` also has (v0.3.0) `purge` (`mm`: the count, `limit`: the lowest
+limit of any saved start's check, null none) and `api_118` (brush passes
+and the end's motion reset work).
 
 Remote method `kiln_sequences_link` (the `KILN_SEQUENCES` macro) answers
 in the console with `http://<printer-ip>/server/kiln_sequences/ui`.
@@ -516,7 +655,11 @@ Events the component handles:
   (`live_gcode`).
 - **`job_state:state_changed`:**
   - `started`: the print-start check (below);
+  - `started`: also notes whether the first colour changes (for the
+    purge box count);
   - `complete`: learn the marks;
+  - `complete`, `cancelled`, `error`: add the print's purge to
+    `kiln_seq_purge_mm` while a saved start has a Purge box full check;
   - `complete`, `cancelled`, `error`: clear the mark log, only if no new
     start began since (`CLEAR=<run>`).
 
@@ -548,6 +691,13 @@ forced login" rule.
 helpers: _KILN_SEQ_LIFT, _KILN_SEQ_TO_BOX, _KILN_SEQ_MESH,
          _KILN_SEQ_START_END, _KILN_SEQ_PARK_END   (v1.2 print_start.cfg's, renamed)
          _KILN_SEQ_MARK                            (block marks, learn.py; run, CLEAR=)
+         _KILN_SEQ_SPOOLS, _KILN_SEQ_PURGE_CHECK, KILN_SEQ_PURGE_EMPTIED,
+         _KILN_SEQ_Z_NUDGE, _KILN_SEQ_SHAKE, _KILN_SEQ_END_BRUSH,
+         _KILN_SEQ_UNLOAD, _KILN_SEQ_END_GUARD_CHECK, _KILN_SEQ_COOL,
+         _KILN_SEQ_COOL_STEP                       (v0.3.0 blocks)
+[delayed_gcode _KILN_SEQ_END_GUARD]     the unload's heater guard (v0.3.0)
+a start whose Check block maps tools: [gcode_macro <name>] (IFS_MAP_TOOL
+         lines) -> [gcode_macro <name>_RUN] (the start)
 use start on: [gcode_macro PRINT_START] -> KILN_SEQ_PRINT_START {rawparams}
 use end on:   [gcode_macro PRINT_END]   -> KILN_SEQ_PRINT_END
 use swap on:  [gcode_macro T0..T3]      -> _KILN_SEQ_SWAP TOOL=n (_NOPOOP_T TOOL=n
@@ -625,6 +775,12 @@ temperatures (170/0, 220/60, 300/110 C) and no slot.
 | wait_never | a wait can't finish (waiting for more than the set target, or cooling below it) |
 | settle | a "settle" wait for a temperature other than the one the block sets |
 | limits | the bed above its max_temp, or a nozzle word used on the bed; any value outside its range is refused when the sequence is read |
+| check_first | Check the loaded spools or Purge box full check after a block that heats (a Heat block not set to off, the first-colour change) |
+| nudge_after_probe | the First-layer Z nudge before any Z check or mesh |
+| guard_file | Nozzle guard off in a default sequence (it is for one file) |
+| end_lowered | at the end, a block that goes into the purge box (Brush hot, Unload, Shake) before a Retract, lift and park that lowers the bed (lift > 0, or to the bottom) |
+| end_hot | at the end, Brush hot or Unload after Heaters off switched the nozzle off |
+| swap_temp | the colour change's set temperature below `min_extrude_temp`, or below any of the file's materials |
 
 **Lowest extrusion temperature** (`safety.extrude_mins`,
 `rules.js extrudeMins`). It is the highest of:
@@ -659,7 +815,13 @@ through the old. Examples:
 - the print starts before the bed is at temperature;
 - a custom block is not checked;
 - the end leaves a heater on;
-- a colour change for a file with no tool.
+- a colour change for a file with no tool;
+- a negative First-layer Z nudge (`nudge_down`);
+- Cool the bed or Notify while the nozzle is still on (`end_after_off`).
+
+Each rule has a sequence that breaks it in `tests/test_safety.py`
+(`NewRules` for v0.3.0's), and `tests/test_rules_js.py` runs the page's
+rules on the same cases (every v0.3.0 block at every place).
 
 ## Estimator
 
@@ -696,6 +858,14 @@ the slug log on kiln-host and the factory config).
   (`PARK_END_PRINT_TOP`), because the file's height isn't known. The purge
   box adds 1 s (`PARK_END_BOX_EXTRA`: two moves and the slow 9 mm in). These
   come from ad5x.cfg's feed rates, not from a log.
+- **v0.3.0 blocks** (not measured; worked out from the macros' moves and
+  ifs.py's steps, `constants.py`): shake `SHAKE_APPROACH_TIME` 1.5 s +
+  `SHAKE_ROUND_TIME` 0.5 s per round; unload `END_UNLOAD_TIME` 35 s;
+  brush `BRUSH_TIME` × passes; cool the bed from the print's bed
+  temperature at `BED_COOL_RATE`, at most the minutes. The checks, the
+  nudge, light, sound, fan, notify and guard off take no time and aren't
+  learned. The prime line uses its set length, speed and flow; off is the
+  owed retraction only.
 - **Seeded** from the 2026-12-01 slug log: about 1 min heating, 600 s
   soak, 9 points × 3 samples. That log writes Stats once a minute, so the
   times are only good to about a minute.
@@ -718,7 +888,12 @@ the slug log on kiln-host and the factory config).
   - `purge_box|30|300`;
   - `park_end` (the default way), `park_end|bottom|xy`,
     `park_end|lift|box`, `park_end|bottom|box` (the mark's `W=`);
-  - `home`, `park_box`, `brush`, `prime_line`, ...
+  - `home`, `park_box`, `brush`, `prime_line`, ...;
+  - v0.3.0: `brush|3` / `brush_end|2` (set passes; auto keeps `brush`),
+    `prime_line|on|100|1200` / `prime_line|off|0|0` (set values; all
+    auto keeps `prime_line`), `shake|3`, `cool_bed|60|40` (from, to),
+    `unload`. A block at its defaults writes the same mark as before, so
+    learned times stay.
 
   Waits of N seconds, custom blocks and heat blocks without a wait aren't
   learned.
@@ -787,9 +962,9 @@ variant was considered and is not planned (maintainer, 2026-12-01).
 
 ## klippy and kiln-host
 
-The printer side is only `gcode_macro` sections and existing commands, so
-it runs the same on Python klippy and on kiln-host. There is no Python in
-Klipper.
+The printer side is only `gcode_macro` sections (and, from v0.3.0, one
+`delayed_gcode`) and existing commands, so it runs the same on Python
+klippy and on kiln-host. There is no Python in Klipper.
 
 Checked:
 
@@ -818,6 +993,17 @@ Checked:
   on a tree before 1.14 (`be-18-async-late`: the eight cases pass, the
   Z mode case is skipped, the default meshes as before).
 
+  v0.3.0 adds three cases (seq10-seq12): a file's start and end with
+  the new blocks (spools checked, purge count, Z nudge, shake, light,
+  sound, aux fan skipped without the plugin; brush, unload through a
+  stand-in, shake, cool the bed, notify skipped), the slug mistake (slot
+  1 magenta PETG for red PLA: stopped at the check), and a Check block
+  that maps T0 to slot 3 first. Run on a v1.2.2 tree (v12-next-cat's
+  klipper/) and a v1.2.1 tree (tag v1.2.1's klipper/), both with the
+  Rust port's oracle tools (2026-12-07): every case and the kiln-host
+  config check pass on both (56 checks each; seq11's print stops with
+  the check's error, as it should).
+
   The marks run in every case. A test-only PRINT_END shows 18 entries
   after the start on the already-loaded path and 20 when the first colour
   changes.
@@ -835,6 +1021,10 @@ Checked:
     `parser.rs`);
   - `print_stats.total_duration` has a status port;
   - Kiln's own `_KILN_START_DONE` reads it too.
+
+v0.3.0's helpers also use: `|int(0, 16)`, `**`, `str % tuple`,
+`.startswith`, `.strip(chars)`, `.lstrip`, `.split()`, list `.append`,
+`|join`, `is not none` (kiln-template: `methods.rs`, `ops.rs`).
 
 Not checked: a G-code run on kiln-host (so neither the live values'
 comparisons, the `CLEAR=` branch nor `SAFE_KEY`'s `'\x3b'` string escape
@@ -879,6 +1069,13 @@ generated macros use them.
 | `KILN_Z_MODE` (1.14) | not called; `'gcode_macro KILN_Z_MODE' in printer` tells a 1.14 Kiln, and the save variable `kiln_z_mode` is the mode (Kiln's `docs/plugin-api.md`, "Save variables"). The page also reads its `mode`/`source` and `_CHECK_Z_APPLY`'s `apply_drift`, `auto_max` | prologue, `service.z_mode` |
 | `_APPLY_Z_OFFSET` | none (`DRIFT=` not used) | after a mesh |
 | `_PRINT_START_TOOL` | `CHANNEL=<slot>`, and `FLUSH=<mm>` for a set flush; the first colour's load, replaceable in local.cfg. **Now available:** API 1.13 (Kiln OS v1.2.0-rc1) passes `FLUSH=` on to `IFS_SWAP`, so a set flush keeps a local.cfg version too (used from v0.2.1) | the first-colour block |
+| `_RESTORE_Z_OFFSET` (in v1.2.0, v1.2.1) | none; guarded | every end, after the last block |
+| `_KILN_MOTION_RESET` (1.18, v1.2.2) | none; guarded | every end, before the first block |
+| `_NOZZLE_BRUSH PASSES=` (1.18) | 1-5; ignored before | Brush, Brush (hot) |
+| `_SET_GCODE_OFFSET Z_ADJUST=` and `_CHECK_Z_APPLY` `drift` (1.13) | the nudge's mm; the drift is set to drift + mm (Kiln documents setting it to 0) | First-layer Z nudge |
+| `IFS_UNLOAD`, `IFS_SWAP TEMP=`, `IFS_MAP_TOOL` | as ifs.py takes them | Unload, colour change temperature, Check (map) |
+| `M106 P2 S` (1.15), `SET_LED LED=chamber_led WHITE=`, `M300`, `PLAY_SOUND EVENT=` (1.4) | guarded by their objects | Aux fan, Chamber light, Sound |
+| kiln-notify `NOTIFY MSG= [PHOTO=]`, macro pack `KILN_CAMERA_SNAPSHOT` | guarded by `gcode_macro` | Notify |
 | `printer["gcode_macro PRINT_START"]` variables | read: `mesh_every_print` (only while no Z mode is saved, or without `KILN_Z_MODE`), `adaptive_mesh` (start prologue); `standby_temp`, `brush_temp`, `retract`, `z_speed`, `z_lift`, `box_z`, `soak_per_degree`, `soak_max`, `soak_mode`, `soak_points` (reading the current sequence; at run time while live and confirmed) | prologue, `current.py`, `service.live_check` |
 
 Already public, used as documented: `_PRINT_STATUS [MSG=]`,

@@ -34,6 +34,7 @@ import tempfile
 import time
 
 from .blocks import KINDS, SequenceError, kiln_default, normalize
+from .ifslane import family
 
 STORE_VERSION = 1
 MAX_FILES = 200
@@ -231,9 +232,36 @@ def set_file(data, name, info, kind, seq, limits=None):
     entry["size"] = int(info["size"])
     entry["fingerprint"] = info["fingerprint"]
     entry["slicer"] = info.get("slicer", "")
+    fil = filaments(info)
+    if fil:
+        entry["filaments"] = fil
+    else:
+        entry.pop("filaments", None)
     entry["saved"] = time.time()
     files[name] = entry
     data["generation"] = int(data.get("generation", 0)) + 1
+
+
+def filaments(info):
+    """A file's tools for its Check the loaded spools block, kept with its
+    sequences: [[tool, family, colour], ...] for each tool it prints with
+    (T0-T3; family as ifslane.family, "" not known; the slicer's colour
+    text, "" none). The generated check compares the IFS slots with them
+    at the print's start (the file's types aren't in printer.ifs)."""
+    types = info.get("types") or []
+    colors = info.get("colors") or []
+    out = []
+    for t in info.get("tools_used") or []:
+        try:
+            t = int(t)
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= t <= 3:
+            continue
+        typ = str(types[t]) if t < len(types) else ""
+        col = str(colors[t]) if t < len(colors) else ""
+        out.append([t, family(typ), col[:16]])
+    return out
 
 
 def rename_file(data, old, new):

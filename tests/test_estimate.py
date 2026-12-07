@@ -163,6 +163,71 @@ class Start(unittest.TestCase):
         self.assertFalse(e["blocks"][5]["estimate"])
 
 
+class NewBlocks(unittest.TestCase):
+    """v0.3.0: the prime line's length, speed, flow and off; the brush's
+    passes; the new start and end blocks (constants.py, not measured)."""
+
+    def est(self, edit, **extra):
+        seq = blocks.kiln_default("start")
+        for b in seq["blocks"]:
+            edit(b)
+        ctx = context(SLUG, {}, False)
+        ctx.update(extra)
+        return estimate.estimate_start(blocks.normalize(seq, "start"), ctx)
+
+    def row(self, e, t):
+        return [r for r in e["blocks"] if r["type"] == t][0]
+
+    def test_prime_line(self):
+        def pl(**p):
+            def edit(b):
+                if b["type"] == "prime_line":
+                    b["params"].update(p)
+            return self.row(self.est(edit), "prime_line")
+        base, long_, off = pl(), pl(length=120), pl(line="off")
+        self.assertAlmostEqual(long_["time"] - base["time"],
+                               60 / (C.PRIME_LINE_SPEED / 60.))
+        self.assertAlmostEqual(long_["filament"] - base["filament"],
+                               base["filament"] - C.PRIME_LINE_PRIME)
+        self.assertEqual(off["filament"], 0)
+        self.assertLess(off["time"], 1)
+        fast = pl(speed=1200)
+        self.assertLess(fast["time"], base["time"])
+        more = pl(flow=1.5)
+        self.assertGreater(more["filament"], base["filament"])
+        self.assertEqual(more["time"], base["time"])
+
+    def test_brush_passes(self):
+        def br(n):
+            def edit(b):
+                if b["type"] == "brush":
+                    b["params"]["passes"] = n
+            return self.row(self.est(edit), "brush")["time"]
+        self.assertEqual(br("auto"), C.BRUSH_TIME)
+        self.assertEqual(br(3), 3 * C.BRUSH_TIME)
+
+    def test_end_blocks(self):
+        seq = blocks.kiln_default("end")
+        seq["blocks"][1:1] = [blocks.block("brush_end", passes=2),
+                              blocks.block("unload"),
+                              blocks.block("shake", times=4)]
+        seq["blocks"].append(blocks.block("cool_bed", temp=35, minutes=60))
+        seq["blocks"].append(blocks.block("notify"))
+        e = estimate.estimate_end(blocks.normalize(seq, "end"), {"bed": 60})
+        t = dict((r["type"], r["time"]) for r in e["blocks"])
+        self.assertEqual(t["brush_end"], 2 * C.BRUSH_TIME)
+        self.assertEqual(t["unload"], C.END_UNLOAD_TIME)
+        self.assertEqual(t["shake"], C.SHAKE_APPROACH_TIME +
+                         4 * C.SHAKE_ROUND_TIME)
+        self.assertAlmostEqual(t["cool_bed"], 25 / C.BED_COOL_RATE)
+        self.assertEqual(t["notify"], 0)
+        # at most the block's minutes
+        short = blocks.normalize({"kind": "end", "blocks": [
+            blocks.block("cool_bed", temp=35, minutes=5)]}, "end")
+        self.assertEqual(estimate.estimate_end(short, {"bed": 100})["time"],
+                         300)
+
+
 class Swap(unittest.TestCase):
     def test_rounds(self):
         t1, mm1, n1 = estimate.swap_cost("#FA0000", "#F600EC")

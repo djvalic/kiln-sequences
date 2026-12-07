@@ -35,6 +35,7 @@ KINDS = ("start", "swap", "end")
 WHEN = ("always", "change", "no_change")
 TEMP_WORDS = ("print", "standby", "brush", "off")
 MAX_BLOCKS = 40
+TEXT_MAX = 60
 MAX_CUSTOM_LINES = 20
 MAX_CUSTOM_LINE = 120
 
@@ -79,6 +80,18 @@ LIVE_PARAMS = {("park_box", "z"): "box_z",
                ("soak", "per_degree"): "soak_per_degree",
                ("soak", "max"): "soak_max", ("soak", "mode"): "soak_mode",
                ("soak", "points"): "soak_points"}
+
+# Shared parameter specs
+PASSES = {"type": "choice", "choices": ["auto", 1, 2, 3, 4, 5],
+          "default": "auto", "label": "Passes",
+          "help": "auto: Kiln's (one pass, or _NOZZLE_BRUSH's "
+                  "variable_material_passes for the loaded slot's "
+                  "material). 1-5: PASSES= (plugin API 1.18, Kiln OS "
+                  "v1.2.2); an older Kiln brushes once whatever is set"}
+MAP_SLOT = {"type": "choice", "choices": ["keep", 1, 2, 3, 4],
+            "default": "keep",
+            "help": "IFS_MAP_TOOL before the check and before the start "
+                    "reads the tool map (keep: the map as it is)"}
 
 # type -> catalog entry. "kinds": where the block may be used. "moves",
 # "extrudes", "probes": what the safety rules look at. "status": the line
@@ -153,7 +166,9 @@ CATALOG = {
     "brush": {
         "title": "Brush the nozzle", "kinds": ["start"], "moves": True,
         "status": "", "help": "Across the brush at the purge box",
-        "params": {},
+        "params": {
+            "passes": dict(PASSES),
+        },
     },
     "swap": {
         "title": "Colour change (first colour)", "kinds": ["start"],
@@ -189,8 +204,126 @@ CATALOG = {
     "prime_line": {
         "title": "Prime line", "kinds": ["start"], "moves": True,
         "extrudes": True, "status": "",
-        "help": "Wipe on the box edge, then a prime line in front of the objects",
+        "help": "Wipe on the box edge, then a prime line in front of the "
+                "objects (Kiln's _PRIME_LINE, set for this print only: "
+                "every value is written before the line and put back to "
+                "the config's after it)",
+        "params": {
+            "line": {"type": "choice", "choices": ["on", "off"],
+                     "default": "on", "label": "Draw the line",
+                     "help": "off: no line in this print (_PRIME_LINE's "
+                             "prime_line 0); the retraction a colour change "
+                             "left is still put back. The safety rules "
+                             "count it as a line either way"},
+            "length": {"type": "int_or_auto", "default": "auto", "min": 10,
+                       "max": 200, "label": "Length (mm, auto: Kiln's)"},
+            "flow": {"type": "float_or_auto", "default": "auto", "min": 0.5,
+                     "max": 2.0, "label": "Flow (x, auto: Kiln's)"},
+            "speed": {"type": "int_or_auto", "default": "auto", "min": 60,
+                      "max": 3000, "label": "Speed (mm/min, auto: Kiln's)"},
+        },
+    },
+    "check_spools": {
+        "title": "Check the loaded spools", "kinds": ["start"],
+        "moves": False, "check": True, "status": "",
+        "help": "Before any heater: each tool of the file must load a slot "
+                "with filament of the file's material (family: PLA, PETG, "
+                "...) and, if asked, near its colour; else the print stops "
+                "with what is wrong. A file's own sequence knows the file's "
+                "tools; the default only knows the first tool (TOOL=): its "
+                "slot must have filament that can print at the file's "
+                "nozzle temperature",
+        "params": {
+            "colour": {"type": "choice", "choices": ["check", "ignore"],
+                       "default": "check", "label": "Colour",
+                       "help": "check: the slot's colour within the distance "
+                               "below of the file's (a file's own sequence)"},
+            "tolerance": {"type": "int", "default": 100, "min": 10,
+                          "max": 441, "label": "Colour distance allowed",
+                          "help": "RGB distance, 0-441 (red to magenta is "
+                                  "255, two reds about 30)"},
+            "t0": dict(MAP_SLOT, label="Map T0 to slot first"),
+            "t1": dict(MAP_SLOT, label="Map T1 to slot first"),
+            "t2": dict(MAP_SLOT, label="Map T2 to slot first"),
+            "t3": dict(MAP_SLOT, label="Map T3 to slot first"),
+        },
+    },
+    "purge_full": {
+        "title": "Purge box full check", "kinds": ["start"], "moves": False,
+        "check": True, "status": "",
+        "help": "Stops the print with \"empty the purge box\" when the purge "
+                "counted since it was last emptied is over the limit. Each "
+                "finished print adds its estimated purge at the box; "
+                "KILN_SEQ_PURGE_EMPTIED (or Reset on the page's Settings) "
+                "starts the count again",
+        "params": {
+            "limit": {"type": "int", "default": 2000, "min": 100,
+                      "max": 20000, "label": "Limit (mm of filament)"},
+        },
+    },
+    "z_nudge": {
+        "title": "First-layer Z nudge", "kinds": ["start"], "moves": True,
+        "status": "",
+        "help": "After the Z check or mesh: moves the Z offset by this much "
+                "for this print only (_SET_GCODE_OFFSET Z_ADJUST=), never "
+                "saved; the print end puts the saved offset back. Negative "
+                "brings the nozzle closer to the bed",
+        "params": {
+            "mm": {"type": "float", "default": 0.0, "min": -0.2, "max": 0.2,
+                   "label": "Z (mm, -0.20 to 0.20)"},
+        },
+    },
+    "guard_off": {
+        "title": "Nozzle guard off (this file)", "kinds": ["start"],
+        "moves": False, "status": "", "file_only": True,
+        "help": "This file's print starts without arming the nozzle guard "
+                "(NOZZLE_GUARD ARM=1 is left out): nothing pauses it when "
+                "the nozzle hits the print. Only in a file's own sequence",
         "params": {},
+    },
+    "shake": {
+        "title": "Shake out the purge box", "kinds": ["start", "end"],
+        "moves": True, "box": True, "status": "",
+        "help": "To the box's X at its front, then into the box and back "
+                "as the colour change's wipes do (Y 220 + the box offset at "
+                "F12000, into the box at F3000), so the purge falls out",
+        "params": {
+            "times": {"type": "int", "default": 3, "min": 1, "max": 10,
+                      "label": "Times"},
+        },
+    },
+    "light": {
+        "title": "Chamber light", "kinds": ["start", "end"], "moves": False,
+        "status": "",
+        "help": "SET_LED LED=chamber_led WHITE=; nothing on a printer "
+                "without the chamber light",
+        "params": {
+            "brightness": {"type": "int", "default": 100, "min": 0,
+                           "max": 100, "label": "Brightness (%)"},
+        },
+    },
+    "sound": {
+        "title": "Sound", "kinds": ["start", "end"], "moves": False,
+        "status": "",
+        "help": "A beep (M300) or one of Kiln's event sounds (PLAY_SOUND "
+                "EVENT=); nothing without the speaker module",
+        "params": {
+            "sound": {"type": "choice", "default": "beep",
+                      "choices": ["beep", "start", "complete", "error",
+                                  "cancelled", "paused", "refill"],
+                      "label": "Sound"},
+        },
+    },
+    "aux_fan": {
+        "title": "Aux / exhaust fan", "kinds": ["start", "end"],
+        "moves": False, "status": "",
+        "help": "M106 P2: the aux fan of the aux-fan plugin (fan_generic "
+                "chamber_fan), set and left at this speed; add a Wait for a "
+                "time. Nothing without that fan",
+        "params": {
+            "speed": {"type": "int", "default": 100, "min": 0, "max": 100,
+                      "label": "Speed (%)"},
+        },
     },
     "dwell": {
         "title": "Wait", "kinds": ["start", "end"], "moves": False,
@@ -223,6 +356,14 @@ CATALOG = {
             "purge": {"type": "choice", "choices": ["auto", "purge", "prime"],
                       "default": "auto", "label": "At the box",
                       "help": "auto: prime only when the slicer purges (prime tower)"},
+            "temp": {"type": "int_or_auto", "default": "auto", "min": 170,
+                     "max": 300, "label": "Nozzle (C, auto: the IFS's)",
+                     "help": "IFS_SWAP TEMP=: the nozzle for the change, "
+                             "the print's put back after. Refused below the "
+                             "lowest extrusion temperature of the file's "
+                             "materials; at a change whose slot's material "
+                             "needs more, the change runs at the IFS's own "
+                             "temperature, with a console line"},
         },
     },
     # Print end
@@ -271,6 +412,61 @@ CATALOG = {
         "title": "Motors off", "kinds": ["end"], "moves": False,
         "status": "", "help": "X, Y and the extruder (the bed stays held)",
         "params": {},
+    },
+    "brush_end": {
+        "title": "Brush the nozzle (hot)", "kinds": ["end"], "moves": True,
+        "box": True, "hot": True, "status": "",
+        "help": "While the nozzle is still hot, after the park has lowered "
+                "the bed: Kiln's _NOZZLE_BRUSH, into the box along Y and out "
+                "along Y first",
+        "params": {
+            "passes": dict(PASSES),
+        },
+    },
+    "unload": {
+        "title": "Unload the filament", "kinds": ["end"], "moves": True,
+        "extrudes": True, "box": True, "hot": True, "status": "",
+        "help": "IFS_UNLOAD while the nozzle is hot, after the park has "
+                "lowered the bed (the cut goes to the front of the bed). "
+                "Skipped when another plugin drives the IFS (Happy Hare, "
+                "AFC, bambufy-compat's tool changes). A failed unload "
+                "switches the heaters and the part fan off",
+        "params": {},
+    },
+    "cool_bed": {
+        "title": "Cool the bed for part removal", "kinds": ["end"],
+        "moves": False, "status": "",
+        "help": "Bed off, part fan on, wait until the bed is at most the "
+                "temperature (a cancel ends the wait), at most the minutes; "
+                "then the fan off and a beep",
+        "params": {
+            "temp": {"type": "int", "default": 35, "min": 20, "max": 60,
+                     "label": "Until the bed is at most (C)"},
+            "minutes": {"type": "int", "default": 20, "min": 1, "max": 60,
+                        "label": "At most (min)"},
+            "fan": {"type": "choice", "choices": ["on", "off"],
+                    "default": "on", "label": "Part fan"},
+            "beep": {"type": "choice", "choices": ["on", "off"],
+                     "default": "on", "label": "Beep when done"},
+        },
+    },
+    "notify": {
+        "title": "Notify", "kinds": ["end"], "moves": False, "status": "",
+        "help": "NOTIFY MSG= of the notify plugin, and a camera picture with "
+                "the macro pack's KILN_CAMERA_SNAPSHOT; each only when that "
+                "plugin is on",
+        "params": {
+            "message": {"type": "text", "default": "Print finished",
+                        "label": "Message"},
+            "file": {"type": "choice", "choices": ["yes", "no"],
+                     "default": "yes", "label": "Add the file name"},
+            "photo": {"type": "choice", "choices": ["default", "yes", "no"],
+                      "default": "default", "label": "Photo with it",
+                      "help": "default: the notify plugin's setting"},
+            "snapshot": {"type": "choice", "choices": ["no", "yes"],
+                         "default": "no",
+                         "label": "Save a camera picture (macro pack)"},
+        },
     },
 }
 
@@ -376,14 +572,16 @@ def check_value(spec, v, what, limits=None):
             raise SequenceError("%s: %s is outside %s-%s" % (
                 what, n, spec["min"], spec["max"]))
         return n
-    if t == "int_or_auto":
+    if t in ("int_or_auto", "float_or_auto"):
         if v == "auto" or v is None or v == "":
             return "auto"
-        n = _num(v, what, integer=True)
+        n = _num(v, what, integer=(t == "int_or_auto"))
         if n < spec["min"] or n > spec["max"]:
             raise SequenceError("%s: %s is outside %s-%s" % (
                 what, n, spec["min"], spec["max"]))
         return n
+    if t == "text":
+        return check_text(v, what)
     if t == "temp":
         if isinstance(v, str) and v in spec["words"]:
             return v
@@ -444,6 +642,25 @@ def check_custom_gcode(v, what):
 STATUS_MAX = 60
 
 
+def check_text(v, what):
+    """A short text that goes into a G-code line in double quotes (a
+    notification): printable ASCII, nothing that ends the quotes, starts a
+    comment or a template."""
+    if not isinstance(v, str):
+        raise SequenceError("%s: text is needed" % (what,))
+    v = v.strip()
+    if not v:
+        raise SequenceError("%s: no text" % (what,))
+    if len(v) > TEXT_MAX:
+        raise SequenceError("%s: at most %d characters" % (what, TEXT_MAX))
+    for bad in ('"', "'", "{", "}", "%", "#", ";", "\\"):
+        if bad in v:
+            raise SequenceError("%s: %r isn't allowed" % (what, bad))
+    if any(ord(c) < 32 or ord(c) > 126 for c in v):
+        raise SequenceError("%s: plain ASCII only" % (what,))
+    return v
+
+
 def check_status(v, what):
     if not isinstance(v, str):
         raise SequenceError("%s: text is needed" % (what,))
@@ -482,6 +699,9 @@ def normalize_blocks(blocks, kind, limits=None, advanced=True):
         when = b.get("when", "always")
         if when not in WHEN or (kind != "start" and when != "always"):
             raise SequenceError("%s: when=%r" % (where, when))
+        if cat.get("file_only") and when != "always":
+            raise SequenceError("%s: runs always (it is for the whole "
+                                "print)" % (where,))
         params = b.get("params") or {}
         if not isinstance(params, dict):
             raise SequenceError("%s: params" % (where,))

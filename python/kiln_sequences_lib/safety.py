@@ -25,9 +25,29 @@
 #   [limits]        temperatures within the printer's limits, the bed not
 #                   set to a nozzle word
 #   [settle]        "settle" waits for the temperature the block sets
+#   [check_first]   the checks that stop a print (Check the loaded spools,
+#                   Purge box full check) before any heater: no block
+#                   before them on any path heats (a Heat block that sets
+#                   a temperature, the first-colour change)
+#   [nudge_after_probe] the first-layer Z nudge only after a Z check or a
+#                   mesh (they set the offset it moves)
+#   [guard_file]    "Nozzle guard off" only in a file's own sequence
+#   print end:
+#   [end_lowered]   nothing goes into the purge box (brush, shake, unload)
+#                   before a park that lowers the bed (Retract, lift and
+#                   park: bed down by more than 0 mm, or to the bottom)
+#   [end_hot]       the brush and the unload before the nozzle is switched
+#                   off (Heaters off: both or nozzle)
+#   colour change:
+#   [swap_temp]     a set nozzle temperature not below min_extrude_temp
+#                   nor, for a file, the lowest extrusion temperature of
+#                   any of its materials
 #   warnings: [bed_cold_start] the print starts before the bed is at its
 #   temperature, [custom] a custom block isn't checked, [heaters_on] the
-#   print end leaves a heater on, [no_tool] a colour change without a tool
+#   print end leaves a heater on, [no_tool] a colour change without a tool,
+#   [end_after_off] bed cooling or a notification while the nozzle is
+#   still on (put Heaters off before them), [nudge_down] a negative
+#   first-layer nudge (the nozzle closer to the bed)
 #
 # The sequence is followed block by block along each path it can take
 # (the first colour changes / is already in the nozzle) and for the file's
@@ -157,6 +177,15 @@ def check_start(seq, file_info=None, limits=None, change_paths=None,
             issues.append(_issue(
                 "warning", "no_tool", "%s: the file names no first tool "
                 "(TOOL=), so nothing is changed" % (_name(i, b),), i))
+        if b["type"] == "guard_off" and not file_info:
+            issues.append(_issue(
+                "error", "guard_file", "%s: only in a file's own sequence "
+                "(the default runs for every print)" % (_name(i, b),), i))
+        if b["type"] == "z_nudge" and b["params"]["mm"] < 0:
+            issues.append(_issue(
+                "warning", "nudge_down", "%s: %.2f mm brings the nozzle "
+                "closer to the bed for the first layer" % (
+                    _name(i, b), b["params"]["mm"]), i))
     for ctx in contexts:
         for change in paths:
             issues += _walk(seq, ctx, change, settings, mins, limits,
@@ -196,7 +225,7 @@ def _walk(seq, ctx, change, settings, mins, limits, paths):
     nozzle_print, bed_print = ctx
     st = {"homed": False, "noz_lo": AMBIENT, "noz_hi": None,
           "noz_target": 0.0, "bed_lo": AMBIENT, "bed_target": 0.0,
-          "probed": False}
+          "probed": False, "heated": None}
     out = []
     suffix = PATH_TEXT[change] if len(paths) > 1 else ""
     # What is in the nozzle: the loaded slot until the first-colour change
@@ -216,6 +245,14 @@ def _walk(seq, ctx, change, settings, mins, limits, paths):
         cat = CATALOG[b["type"]]
         p = b["params"]
         t = b["type"]
+        if cat.get("check") and st["heated"] is not None:
+            j = st["heated"]
+            err("check_first", i, b, "comes after block %d (%s), which "
+                "heats: put it first, before any heater" % (
+                    j + 1, CATALOG[seq["blocks"][j]["type"]]["title"]))
+        if (t == "heat" and p["target"] not in ("off", 0)) or t == "swap":
+            if st["heated"] is None:
+                st["heated"] = i
         if t == "home":
             st["homed"] = True
             continue
@@ -285,6 +322,9 @@ def _walk(seq, ctx, change, settings, mins, limits, paths):
         if t == "prime_line" and not st["probed"]:
             err("probe_first", i, b, "comes before any Z check or bed mesh; "
                 "the nozzle height isn't known yet")
+        if t == "z_nudge" and not st["probed"]:
+            err("nudge_after_probe", i, b, "comes before any Z check or bed "
+                "mesh: put it after the one that sets the Z offset")
         if t == "swap":
             # The swap heats on its own when needed and leaves the nozzle hot
             st["noz_hi"] = None if st["noz_hi"] is None else max(
@@ -326,17 +366,43 @@ def _probe_check(st, standby, err, i, b):
             % standby)
 
 
+def lowers_bed(p):
+    """A park_end that lowers the bed (by more than 0 mm, or to the
+    bottom; params saved before v0.2.4 have no lower)."""
+    return p.get("lower", "by_lift") == "to_bottom" or \
+        float(p.get("lift", 10.0)) > 0
+
+
 def check_end(seq, limits=None):
     issues = []
     off = {"nozzle": False, "bed": False}
+    lowered = False
     for i, b in enumerate(seq["blocks"]):
-        if b["type"] == "heaters_off":
+        t, cat = b["type"], CATALOG[b["type"]]
+        if cat.get("box") and not lowered:
+            issues.append(_issue(
+                "error", "end_lowered", "%s: goes into the purge box before "
+                "the bed is lowered; put Retract, lift and park (the bed "
+                "down) before it" % (_name(i, b),), i))
+        if cat.get("hot") and off["nozzle"]:
+            issues.append(_issue(
+                "error", "end_hot", "%s: the nozzle is already off here; put "
+                "it before Heaters off" % (_name(i, b),), i))
+        if t in ("cool_bed", "notify") and not off["nozzle"]:
+            issues.append(_issue(
+                "warning", "end_after_off", "%s: the nozzle is still on here; "
+                "put it after Heaters off" % (_name(i, b),), i))
+        if t == "park_end" and lowers_bed(b["params"]):
+            lowered = True
+        if t == "heaters_off":
             w = b["params"]["which"]
             if w in ("both", "nozzle"):
                 off["nozzle"] = True
             if w in ("both", "bed"):
                 off["bed"] = True
-        if b["type"] == "custom":
+        if t == "cool_bed":
+            off["bed"] = True
+        if t == "custom":
             issues.append(_issue("warning", "custom", "%s: not checked" % (
                 _name(i, b),), i))
     for h, done in off.items():
@@ -347,12 +413,47 @@ def check_end(seq, limits=None):
     return issues
 
 
+def check_swap(seq, file_info=None, limits=None):
+    """The colour change's set nozzle temperature (IFS_SWAP TEMP=): not
+    below min_extrude_temp, nor below the lowest extrusion temperature of
+    the file's materials (each tool it prints with). At a change whose
+    slot holds a material that needs more, the generated T0-T3 use the
+    IFS's own temperature (generate.SWAP_TEMP_CHECK)."""
+    limits = dict(DEFAULT_LIMITS, **(limits or {}))
+    issues = []
+    for i, b in enumerate(seq["blocks"]):
+        temp = b["params"].get("temp", "auto")
+        if b["type"] != "ifs_swap" or temp == "auto":
+            continue
+        need, why = float(limits["nozzle_min_extrude"]), \
+            " (min_extrude_temp)"
+        if file_info:
+            types = file_info.get("types") or []
+            for t in file_info.get("tools_used") or []:
+                mat = types[t] if 0 <= t < len(types) else ""
+                m = float(MATERIAL_MIN_EXTRUDE.get(family(mat), 0))
+                if m > need:
+                    need, why = m, " (T%d's %s)" % (t, mat)
+        if temp < need:
+            issues.append(_issue(
+                "error", "swap_temp", "%s: %d C is below %d C%s: the new "
+                "filament would be pushed through too cold" % (
+                    _name(i, b), temp, need, why), i))
+        if temp > limits["nozzle_max"]:
+            issues.append(_issue(
+                "error", "limits", "%s: %d C is above the nozzle's %d C" % (
+                    _name(i, b), temp, limits["nozzle_max"]), i))
+    return issues
+
+
 def check(seq, file_info=None, limits=None, slots=None):
     """slots: ifslane.start_materials() (a file's start only)."""
     if seq["kind"] == "start":
         return check_start(seq, file_info, limits, slots=slots)
     if seq["kind"] == "end":
         return check_end(seq, limits)
+    if seq["kind"] == "swap":
+        return check_swap(seq, file_info, limits)
     return []
 
 

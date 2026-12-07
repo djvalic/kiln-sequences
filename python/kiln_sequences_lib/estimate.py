@@ -30,7 +30,7 @@ import math
 from . import constants as C
 from .blocks import CATALOG, SETTINGS
 from .ifslane import flush_volume
-from .learn import CODES, block_code, key_for, park_end_way
+from .learn import CODES, INSTANT, block_code, key_for, mark_values
 
 WAIT_CODE = {"none": 0, "reach": 1, "settle": 2, "cool": 3}
 
@@ -239,8 +239,8 @@ def estimate_start(seq, ctx):
         elif t == "purge_box":
             found = learned_for(ctx, CODES["purge_box"], p["length"],
                                 p["speed"])
-        elif t not in ("heat", "dwell", "custom"):
-            found = learned_for(ctx, block_code(b))
+        elif t not in ("heat",) + INSTANT:
+            found = learned_for(ctx, block_code(b), *mark_values(b))
         if t == "home":
             sim.advance(C.LIFT_TIME + C.HOME_TIME)
             sim.z = C.HOME_Z
@@ -298,7 +298,10 @@ def estimate_start(seq, ctx):
             sim.advance(p["length"] / (p["speed"] / 60.) + C.WIPE_TIME + 1.)
             row["filament"] = p["length"]
         elif t == "brush":
-            sim.advance(C.BRUSH_TIME)
+            n = 1 if p.get("passes", "auto") == "auto" else int(p["passes"])
+            sim.advance(C.BRUSH_TIME * n)
+        elif t == "shake":
+            sim.advance(shake_time(p))
         elif t == "swap":
             secs, mm, note = swap_cost(
                 ctx.get("loaded_color"), ctx.get("first_color"),
@@ -326,23 +329,35 @@ def estimate_start(seq, ctx):
                             C.PROBE_SAMPLES * C.PROBE_SAMPLE_TIME)
                 row["note"] = "centre, %d samples" % C.PROBE_SAMPLES
             sim.z = 5.
+        elif t == "prime_line" and p.get("line", "on") == "off":
+            # No line: the retraction is pushed back at the start's end
+            sim.advance(owed / 30. if owed else 0.)
+            row["note"] = "off"
+            owed = 0.
         elif t == "prime_line":
             nd = float(ctx.get("nozzle_size") or C.NOZZLE_SIZE)
             w = C.PRIME_LINE_WIDTH_FACTOR * nd
             area = math.pi * (C.FILAMENT_DIAMETER / 2.) ** 2
-            line = C.PRIME_LINE_LENGTH * w * C.PRIME_LINE_HEIGHT / area
+            length = C.PRIME_LINE_LENGTH if p.get("length", "auto") == \
+                "auto" else float(p["length"])
+            speed = C.PRIME_LINE_SPEED if p.get("speed", "auto") == \
+                "auto" else float(p["speed"])
+            flow = 1. if p.get("flow", "auto") == "auto" else float(p["flow"])
+            line = length * w * C.PRIME_LINE_HEIGHT * flow / area
             sim.advance((owed + C.PRIME_LINE_PRIME) /
                         (C.PRIME_LINE_PRIME_SPEED / 60.) +
-                        C.PRIME_LINE_LENGTH / (C.PRIME_LINE_SPEED / 60.) +
+                        length / (speed / 60.) +
                         C.PRIME_LINE_WIPE_TIME + 1.)
             row["filament"] = C.PRIME_LINE_PRIME + line
+            if length != C.PRIME_LINE_LENGTH:
+                row["note"] = "%d mm" % length
             owed = 0.
         elif t == "dwell":
             sim.advance(p["seconds"])
         elif t == "custom":
             row["estimate"] = False
             row["note"] = "not estimated"
-        if t not in ("dwell", "custom") and not (
+        if t not in INSTANT and not (
                 t == "heat" and p["wait"] == "none"):
             _apply_learned(sim, row, t0, found)
         row["time"] = sim.t - t0
@@ -354,6 +369,38 @@ def estimate_start(seq, ctx):
     return {"blocks": rows, "time": sim.t, "filament": total_f,
             "grams": filament_grams(total_f, ctx.get("density") or
                                     C.DEFAULT_DENSITY)}
+
+
+def shake_time(p):
+    return C.SHAKE_APPROACH_TIME + C.SHAKE_ROUND_TIME * int(p["times"])
+
+
+def cool_bed_time(p, bed_from=None):
+    """Bed off until it is at most p temp (BED_COOL_RATE), at most the
+    block's minutes."""
+    start = float(bed_from if bed_from else C.COOL_BED_FROM)
+    secs = max(0., start - float(p["temp"])) / C.BED_COOL_RATE
+    return min(secs, 60. * float(p["minutes"]))
+
+
+def end_block_time(b, ctx):
+    """An end block's default time (constants.py): 0 for the instant
+    ones."""
+    t, p = b["type"], b["params"]
+    if t == "park_end":
+        return park_end_time(p)
+    if t == "dwell":
+        return float(p["seconds"])
+    if t == "brush_end":
+        n = 1 if p.get("passes", "auto") == "auto" else int(p["passes"])
+        return C.BRUSH_TIME * n
+    if t == "shake":
+        return shake_time(p)
+    if t == "unload":
+        return C.END_UNLOAD_TIME
+    if t == "cool_bed":
+        return cool_bed_time(p, (ctx or {}).get("bed"))
+    return 0.
 
 
 def park_end_time(p):
@@ -373,18 +420,13 @@ def estimate_end(seq, ctx=None):
     rows = []
     total = 0.
     for i, b in enumerate(seq["blocks"]):
-        t = 0.
-        way = 0
-        if b["type"] == "park_end":
-            t = park_end_time(b["params"])
-            way = park_end_way(b["params"])
-        elif b["type"] == "dwell":
-            t = float(b["params"]["seconds"])
+        t = end_block_time(b, ctx)
+        a, z, way = mark_values(b, (ctx or {}).get("bed"))
         row = {"block": i, "type": b["type"], "runs": True,
                "time": t, "filament": 0., "note": "",
                "estimate": b["type"] != "custom"}
-        if b["type"] not in ("dwell", "custom"):
-            secs, n = learned_for(ctx or {}, block_code(b), w=way)
+        if b["type"] not in INSTANT:
+            secs, n = learned_for(ctx or {}, block_code(b), a, z, way)
             row["samples"] = n
             row["source"] = "default" if secs is None else "learned"
             if secs is not None:

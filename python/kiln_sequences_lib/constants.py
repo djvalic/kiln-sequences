@@ -80,6 +80,27 @@ SWAP_FLUSH_SPEED = 300.0     # mm/min
 SWAP_PRIME = 40.0            # a swap that only primes (slicer purges)
 SWAP_ROUNDS_THRESHOLD = 400  # purge_volume_threshold: 2 rounds above it
 
+# --- v0.3.0 blocks: NOT measured yet ------------------------------------
+# Worked out from the moves the macros make and ifs.py's steps, not from a
+# log; learned times (learn.py) replace them after LEARN_MIN_SAMPLES prints.
+# Shake out the purge box: 9 mm into the box at 50 mm/s and out at
+# 200 mm/s is about 0.25 s of travel; with the stops between moves about
+# half a second a round
+SHAKE_ROUND_TIME = 0.5
+SHAKE_APPROACH_TIME = 1.5    # to the box's front and X from anywhere
+# Unload at the end (IFS_UNLOAD while hot: lift, cut at the front, to the
+# box, unload 60 mm and retract 70 mm into the IFS, back): the swap's
+# unload half, about a third of SWAP_FIXED_TIME
+END_UNLOAD_TIME = 35.0
+# Brush at the end: BRUSH_TIME per pass (Kiln's own number of passes is 1
+# unless its material_passes says otherwise)
+# Bed cooling for part removal: BED_COOL_RATE with the part fan on as
+# well (it blows on the plate, not the bed's underside: not counted)
+COOL_BED_FROM = 60.0         # the bed when the print ends, if not known
+# The purge box's count (Purge box full check) adds each print's purge at
+# the box: the start's Purge at the box blocks and the first colour's and
+# every colour change's purge (swap_cost); the prime line goes on the bed
+
 # --- Print end -----------------------------------------------------------
 PARK_END_TIME = 5.5          # retract, 10 mm down, to the back (0.5 s
                              # less since v0.2.5: the bed at 20 mm/s)

@@ -241,6 +241,122 @@ class SlotMaterial(unittest.TestCase):
         self.assertIsNone(ifslane.start_materials(SLUG, None, None))
 
 
+def end(*bl):
+    return blocks.normalize({"kind": "end", "blocks": list(bl)}, "end")
+
+
+def insert(seq, i, b):
+    seq = kseq.deep(seq)
+    seq["blocks"].insert(i, b)
+    return blocks.normalize(seq, seq["kind"])
+
+
+def at(seq, btype):
+    return [i for i, b in enumerate(seq["blocks"]) if b["type"] == btype][0]
+
+
+class NewRules(unittest.TestCase):
+    """v0.3.0's rules: each has a sequence that breaks it (refused) and
+    the same block at a good place (allowed)."""
+
+    def test_check_first(self):
+        for t in ("check_spools", "purge_full"):
+            good = insert(kiln(), 0, block(t))
+            self.assertEqual(safety.errors(safety.check(good, SLUG)), [], t)
+            # after the first heater (block 1 heats the bed)
+            bad = insert(kiln(), 1, block(t))
+            self.assertIn("check_first", rules(bad), t)
+            self.assertIn("check_first", rules(bad, SLUG), t)
+            # an "off" Heat block doesn't count as a heater
+            off = insert(kiln(), 0, block("heat", heater="nozzle",
+                                          target="off"))
+            off = insert(off, 1, block(t))
+            self.assertNotIn("check_first", rules(off), t)
+
+    def test_nudge_after_probe(self):
+        s = kiln()
+        probe = min(i for i, b in enumerate(s["blocks"])
+                    if blocks.CATALOG[b["type"]].get("probes"))
+        bad = insert(s, probe, block("z_nudge", mm=0.05))
+        self.assertIn("nudge_after_probe", rules(bad))
+        good = insert(s, at(s, "prime_line"), block("z_nudge", mm=0.05))
+        self.assertEqual(safety.errors(safety.check(good, SLUG)), [])
+        self.assertEqual(safety.check(good, SLUG), [])
+
+    def test_nudge_down_warns(self):
+        s = kiln()
+        down = insert(s, at(s, "prime_line"), block("z_nudge", mm=-0.1))
+        self.assertEqual(rules(down), set())
+        self.assertIn("nudge_down", rules(down, level="warning"))
+        with self.assertRaises(SequenceError):
+            insert(s, at(s, "prime_line"), block("z_nudge", mm=-0.25))
+
+    def test_guard_file(self):
+        bad = insert(kiln(), 0, block("guard_off"))
+        self.assertIn("guard_file", rules(bad))
+        self.assertNotIn("guard_file", rules(bad, SLUG))
+        with self.assertRaises(SequenceError):
+            insert(kiln(), 0, dict(block("guard_off"), when="change"))
+
+    def test_prime_line_off_keeps_rules(self):
+        """Prime line off still counts as an extruding block after the
+        probe: it must come after the Z check and with the nozzle hot."""
+        s = kseq.deep(kiln())
+        s["blocks"][at(s, "prime_line")]["params"]["line"] = "off"
+        s = blocks.normalize(s, "start")
+        self.assertEqual(safety.check(s, SLUG), [])
+        moved = kseq.deep(s)
+        moved["blocks"].insert(0, moved["blocks"].pop(at(s, "prime_line")))
+        self.assertTrue({"probe_first", "hot_extrude"} <= rules(moved))
+
+    def test_end_lowered(self):
+        e = blocks.kiln_default("end")
+        for t in ("brush_end", "unload", "shake"):
+            good = insert(e, 1, block(t))
+            self.assertEqual(safety.errors(safety.check(good)), [], t)
+            bad = insert(e, 0, block(t))
+            self.assertIn("end_lowered", rules(bad), t)
+            flat = kseq.deep(good)
+            flat["blocks"][0]["params"].update(lift=0, lower="by_lift")
+            self.assertIn("end_lowered", rules(flat), t)
+            low = kseq.deep(good)
+            low["blocks"][0]["params"].update(lift=0, lower="to_bottom")
+            self.assertNotIn("end_lowered", rules(low), t)
+
+    def test_end_hot(self):
+        e = blocks.kiln_default("end")
+        heat = at(e, "heaters_off")
+        for t in ("brush_end", "unload"):
+            bad = insert(e, heat + 1, block(t))
+            self.assertIn("end_hot", rules(bad), t)
+            # the bed alone off: the nozzle still hot
+            bed = kseq.deep(bad)
+            bed["blocks"][heat]["params"]["which"] = "bed"
+            self.assertNotIn("end_hot", rules(bed), t)
+        # shake doesn't need the heat
+        self.assertNotIn("end_hot", rules(insert(e, heat + 1,
+                                                 block("shake"))))
+
+    def test_end_after_off(self):
+        e = blocks.kiln_default("end")
+        for t in ("cool_bed", "notify"):
+            good = insert(e, at(e, "heaters_off") + 1, block(t))
+            self.assertEqual(safety.check(good), [], t)
+            early = insert(e, 0, block(t))
+            self.assertIn("end_after_off", rules(early, level="warning"), t)
+
+    def test_swap_temp(self):
+        sw = blocks.normalize({"kind": "swap", "blocks": [
+            block("ifs_swap", temp=200)]}, "swap")
+        self.assertEqual(safety.check(sw), [])
+        self.assertEqual(safety.check(sw, SLUG), [])        # PLA
+        petg = dict(SLUG, types=["PETG"])
+        self.assertIn("swap_temp", rules(sw, petg))
+        low = dict(blocks.DEFAULT_LIMITS, nozzle_min_extrude=210)
+        self.assertIn("swap_temp", set(
+            i["rule"] for i in safety.errors(safety.check(sw, None, low))))
+
+
 class Values(unittest.TestCase):
     def bad(self, b, kind="start", advanced=True):
         with self.assertRaises(SequenceError):

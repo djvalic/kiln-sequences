@@ -11,10 +11,19 @@ v1.1's), and what you save runs only once you switch it on, one switch
 per sequence.
 
 - **Start:** home, heat (bed or nozzle, with or without a wait), bed heat
-  soak, park in the purge box, purge, brush, first-colour change, Z check,
-  bed mesh, prime line, wait, and custom G-code (advanced switch). Kiln's
-  own v1.2 start is the default, block for block, and "Reset to Kiln's
-  default" is always there.
+  soak, park in the purge box, purge, brush (Kiln's number of passes or
+  1-5), first-colour change, Z check, bed mesh, prime line (on or off, its
+  length, flow and speed for this print), wait, and custom G-code
+  (advanced switch). Kiln's own v1.2 start is the default, block for
+  block, and "Reset to Kiln's default" is always there.
+- **Checks before anything heats:** "Check the loaded spools" stops the
+  print when a tool would load the wrong material or colour (it can map
+  the tools first), and "Purge box full check" stops it when about the
+  set length of filament went into the purge box since you last emptied
+  it (Settings > I emptied the purge box).
+- **More start blocks:** a first-layer Z nudge for this print (never
+  saved, ±0.20 mm), shake out the purge box, chamber light, sound, the
+  aux/exhaust fan, and (in a file's own start only) nozzle guard off.
 - **Z before the print** follows Kiln's saved Z mode (`KILN_Z_MODE
   MODE=mesh|auto|stock`, Kiln OS v1.2.0-rc5 on) as Kiln's own start does:
   a Bed mesh block set to auto and a Z check block do what the mode says,
@@ -23,7 +32,15 @@ per sequence.
 - **Colour change:** the flush, purge rounds and purge/prime of every T0-T3.
 - **End:** park, heaters off, fan off, motors off, wait, custom. The park
   goes to an X/Y spot or into the purge box, and lowers the bed by a set
-  amount or all the way to the bottom switch.
+  amount or all the way to the bottom switch. Also: brush while hot,
+  unload the filament, shake out the purge box, cool the bed for part
+  removal, notify (with the kiln-notify plugin, a camera snapshot with
+  the macro pack), chamber light, sound and aux fan. Like Kiln's own
+  `PRINT_END`, every end puts the Z offset back to the saved one and, on
+  Kiln v1.2.2, resets speed and flow factors first.
+- **Colour change temperature:** the IFS colour change can run at a set
+  nozzle temperature (`IFS_SWAP TEMP=`); never below what the slot's
+  material needs.
 - **IFS lane:** what's in the nozzle, which slot each of the file's tools
   loads, and a warning when the slot holds another colour or material
   than the file wants. "Map T0 to slot 3" fixes the tool map for the next
@@ -45,7 +62,18 @@ writes anything:
 - a prime line or print with no Z check or mesh before it;
 - a soak before the bed is hot;
 - waits that can never end;
-- values outside the printer's limits.
+- values outside the printer's limits;
+- a check that stops the print placed after a heater;
+- a Z nudge before the Z check or mesh;
+- at the end: going into the purge box before the bed is lowered, and
+  brushing or unloading after the nozzle is off;
+- a colour change temperature below the material's.
+
+Blocks that call other plugins (kiln-notify's `NOTIFY`, the macro pack's
+`KILN_CAMERA_SNAPSHOT`, the aux fan, the chamber light, the sound module)
+do nothing on a printer without them. Brush passes and the end's motion
+reset need Kiln OS v1.2.2 (plugin API 1.18); on v1.2.1 they are left
+out, and the page says so.
 
 ## Use it
 
@@ -122,8 +150,9 @@ config directory if you don't want to keep your sequences.
 Kiln OS with plugin API 1.13 (Kiln OS v1.2) for editing: the generated
 start calls Kiln's print start helpers, which 1.13 makes public. On 1.12
 it loads and shows the printer's sequences read-only, with a message. The
-printer side is only `gcode_macro` sections, so it runs the same on Python
-klippy and on kiln-host. Kiln's saved Z mode (plugin API 1.14) is
+printer side is only `gcode_macro` sections (and one `delayed_gcode`, the
+end unload's heater guard), so it runs the same on Python klippy and on
+kiln-host. Kiln's saved Z mode (plugin API 1.14) is
 followed where Kiln has it; on an older Kiln the start does about Z what
 it did before (`mesh_every_print`). kiln-host in Kiln OS v1.2.0-rc1 and rc2 reports
 plugin API 1.12 by mistake (fixed in rc3): there the page is read-only and

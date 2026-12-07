@@ -127,6 +127,32 @@ function shot(label) {
     console.log('park fields before: ' + before.join(', '));
     console.log('park fields after: ' + after.join(', '));
   }
+  // v0.3.0's blocks: each added from the palette (its form opens) on the
+  // start and end tabs, with a file picked (Nozzle guard off is only
+  // offered for a file), then the swap's temperature
+  const palette = () => { const out = []; byId.panel.walk(n => { if (n.tagName === 'BUTTON' && n._text && n._text.startsWith('+ ')) out.push(n._text); }); return out; };
+  byId.file.value = files[0] || ''; byId.file.fire('change'); await sleep(700);
+  for (const [ti, kind] of [[0, 'start'], [2, 'end']]) {
+    tabButtons[ti].onclick(); await sleep(300);
+    const names = palette();
+    console.log(kind + ' palette with a file: ' + names.join(', '));
+    for (const nm of names) {
+      if (nm === '+ Custom G-code') continue;
+      const btn = find(n => n.tagName === 'BUTTON' && n._text === nm);
+      if (!btn) { console.error('no palette button ' + nm); errors++; continue; }
+      btn.fire('click'); await sleep(30);
+      console.log('added ' + nm + ': ' + byId.panel.text().split('\n')
+        .filter(l => l.indexOf('need Kiln v1.2.2') >= 0 || l.indexOf('nozzle guard isn') >= 0)
+        .map(l => l.trim()).join(' | '));
+    }
+    await sleep(600);
+    shot('new blocks / ' + kind);
+  }
+  byId.file.value = ''; byId.file.fire('change'); await sleep(700);
+  tabButtons[0].onclick(); await sleep(300);
+  console.log('start palette without a file: ' + palette().join(', '));
+  tabButtons[5].onclick(); await sleep(300);
+  shot('settings again');
   console.log(errors ? 'FAILED' : 'PAGE OK');
   process.exit(errors ? 1 : 0);
 })();

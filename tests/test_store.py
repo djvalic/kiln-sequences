@@ -101,6 +101,18 @@ class Keying(unittest.TestCase):
         self.assertEqual(files["sub/slug.gcode"]["size"],
                          os.path.getsize(self.slug))
 
+    def test_file_filaments_kept(self):
+        """The file's tools (material family, colour) are kept with its
+        sequences, for its Check the loaded spools block."""
+        e = self.svc.data["files"]["sub/slug.gcode"]
+        self.assertEqual(e["filaments"], [[0, "PLA", e["filaments"][0][2]]])
+        self.assertTrue(e["filaments"][0][2].startswith("#"))
+        self.assertEqual(store.filaments({
+            "tools_used": [0, 2, 5, "x"], "types": ["PETG-CF", "", "PLA"],
+            "colors": ["#00FF00"]}),
+            [[0, "PETG", "#00FF00"], [2, "PLA", ""]])
+        self.assertEqual(store.filaments({}), [])
+
     def test_other_file_has_default(self):
         shutil.copy(SLUG_SRC, os.path.join(self.gc, "slug2.gcode"))
         f = self.svc.file("slug2.gcode", self.st)

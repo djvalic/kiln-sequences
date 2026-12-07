@@ -41,6 +41,42 @@ class Keys(unittest.TestCase):
         self.assertIsNone(learn.key_for(H["dwell"]))
         self.assertIsNone(learn.key_for(H["custom"]))
         self.assertIsNone(learn.key_for(999))
+        # v0.3.0
+        self.assertEqual(learn.key_for(H["brush"]), "brush")
+        self.assertEqual(learn.key_for(H["brush"], 0, 0, 3), "brush|3")
+        self.assertEqual(learn.key_for(H["brush_end"], 0, 0, 2),
+                         "brush_end|2")
+        self.assertEqual(learn.key_for(H["prime_line"]), "prime_line")
+        self.assertEqual(learn.key_for(H["prime_line"], 100, 1200, 0),
+                         "prime_line|on|100|1200")
+        self.assertEqual(learn.key_for(H["prime_line"], 0, 0, 1),
+                         "prime_line|off|0|0")
+        self.assertEqual(learn.key_for(H["shake"], 0, 0, 3), "shake|3")
+        self.assertEqual(learn.key_for(H["cool_bed"], 58, 35), "cool_bed|60|40")
+        self.assertEqual(learn.key_for(H["unload"]), "unload")
+        for t in ("check_spools", "z_nudge", "light", "sound", "aux_fan",
+                  "notify", "guard_off", "purge_full"):
+            self.assertIsNone(learn.key_for(H[t]), t)
+
+    def test_codes(self):
+        """Codes are append-only and unique; every block has one; a mark
+        and the estimate's lookup give the same key."""
+        self.assertEqual(len(set(H.values())), len(H))
+        self.assertEqual(set(H) - {"heat_bed", "heat_nozzle"},
+                         set(blocks.CATALOG) - {"heat", "ifs_swap"})
+        for b in (blocks.block("brush", passes=2),
+                  blocks.block("prime_line", length=90),
+                  blocks.block("prime_line", line="off"),
+                  blocks.block("shake", times=5),
+                  blocks.block("cool_bed", temp=30)):
+            args = dict(x.split("=") for x in learn.mark_args(b).split())
+            a, z, w = learn.mark_values(b, 60)
+            if "H" in args:
+                args["A"] = 60
+            self.assertEqual(
+                learn.key_for(H[b["type"]], float(args.get("A", 0)),
+                              float(args.get("Z", 0)), int(args.get("W", 0))),
+                learn.key_for(H[b["type"]], a, z, w), b)
 
 
 class Durations(unittest.TestCase):

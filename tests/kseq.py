@@ -125,6 +125,12 @@ def printer_state(change=True, slicer_purges=False, hot=False, tool_map=None,
 SKIP = ("RESPOND", "_PRINT_START_CHECK", "_PRINT_STATUS", "CLEAR_PAUSE",
         "BED_MESH_CLEAR", "_SET_GCODE_OFFSET", "_KILN_START_DONE", "M82",
         "QUERY_ENDSTOPS", "_KILN_SEQ_MARK")
+# The prime line's values the generated start writes for this print (and
+# puts back after it): with every option at auto they are _PRIME_LINE's
+# own (test_generate.PrimeLine checks that), so they don't count as a step
+PRIME_LINE_VALUES = re.compile(
+    r"SET_GCODE_VARIABLE MACRO=_PRIME_LINE VARIABLE=(prime_line|length|flow|"
+    r"speed) ")
 RENAME = {"_PRINT_START_LIFT": "LIFT", "_KILN_SEQ_LIFT": "LIFT",
           "_PRINT_START_MESH": "MESH", "_KILN_SEQ_MESH": "MESH",
           "_PRINT_START_END": "END", "_KILN_SEQ_START_END": "END"}
@@ -141,7 +147,8 @@ def steps(lines):
         w = ln.split()
         cmd = w[0]
         if cmd.startswith(SKIP) or ln.startswith(
-                "SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY"):
+                "SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY") or \
+                PRIME_LINE_VALUES.match(ln):
             continue
         if cmd in ("G90",):
             continue

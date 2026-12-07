@@ -111,7 +111,8 @@ class KilnSequences:
                ("apply", ["POST"], self._apply),
                ("map_tool", ["POST"], self._map_tool),
                ("menu", ["POST"], self._menu),
-               ("learned", ["POST"], self._learned)]
+               ("learned", ["POST"], self._learned),
+               ("purge", ["POST"], self._purge)]
         for name, methods, cb in api:
             self.server.register_endpoint(
                 "/server/kiln_sequences/" + name, methods, cb)
@@ -262,10 +263,15 @@ class KilnSequences:
         if evt == "started":
             await self._print_started(new_stats.get("filename") or "")
         elif evt in ("complete", "cancelled", "error"):
-            await self._print_ended(evt == "complete")
+            await self._print_ended(evt == "complete",
+                                    new_stats.get("filename") or "")
 
     async def _print_started(self, filename: str) -> None:
         st = await self._status()
+        try:
+            await self._run(self.svc.purge_print_started, filename, st)
+        except Exception:
+            logging.exception("kiln_sequences: purge box count")
         res = await self._run(self.svc.print_start_check, filename, st)
         if res["message"]:
             self._console(res["message"])
@@ -274,7 +280,16 @@ class KilnSequences:
             if gcode:
                 self._gcode_bg(gcode)
 
-    async def _print_ended(self, completed: bool) -> None:
+    async def _print_ended(self, completed: bool, filename: str = "") -> None:
+        # The purge box's count (a Purge box full check in a saved start)
+        try:
+            st = await self._status()
+            gcode = await self._run(self.svc.purge_count_gcode, filename, st,
+                                    completed)
+            if gcode:
+                self._gcode_bg(gcode)
+        except Exception:
+            logging.exception("kiln_sequences: purge box count")
         kapis = self.server.lookup_component("klippy_apis")
         try:
             res = await kapis.query_objects(
@@ -374,6 +389,15 @@ class KilnSequences:
             raise self.server.error("action: reset", 400)
         async with self.lock:
             return {"learned": await self._run(self.svc.reset_learned)}
+
+    async def _purge(self, web_request: WebRequest) -> Dict[str, Any]:
+        """The purge box was emptied: its count back to 0."""
+        if web_request.get_str("action") != "reset":
+            raise self.server.error("action: reset", 400)
+        gcode = self.svc.purge_reset_gcode()
+        kapis = self.server.lookup_component("klippy_apis")
+        await kapis.run_gcode(gcode)
+        return {"sent": gcode}
 
     async def _remote_link(self) -> None:
         addrs = []

@@ -117,6 +117,13 @@
       if (b.type === 'swap' && fileInfo && !hasTool)
         issues.push(issue('warning', 'no_tool', nm + ': the file names no ' +
           'first tool (TOOL=), so nothing is changed', i));
+      if (b.type === 'guard_off' && !fileInfo)
+        issues.push(issue('error', 'guard_file', nm + ': only in a file\'s ' +
+          'own sequence (the default runs for every print)', i));
+      if (b.type === 'z_nudge' && p.mm < 0)
+        issues.push(issue('warning', 'nudge_down', nm + ': ' +
+          Number(p.mm).toFixed(2) + ' mm brings the nozzle closer to the ' +
+          'bed for the first layer', i));
     });
     contexts.forEach(function (ctx) {
       paths.forEach(function (change) {
@@ -165,7 +172,7 @@
   function walk(seq, catalog, ctx, change, s, mins, paths) {
     var nozzlePrint = ctx[0], bedPrint = ctx[1];
     var st = {homed: false, nozLo: AMBIENT, nozHi: null, bedLo: AMBIENT,
-      bedTarget: 0, probed: false};
+      bedTarget: 0, probed: false, heated: null};
     var out = [];
     var suffix = paths.length > 1 ? PATH_TEXT[change] : '';
     var cur = change ? mins.loaded : mins.first;
@@ -185,6 +192,12 @@
       if (b.when === 'change' && !change) return;
       if (b.when === 'no_change' && change) return;
       var cat = catalog[b.type], p = b.params, t = b.type;
+      if (cat.check && st.heated !== null)
+        err('check_first', i, b, 'comes after block ' + (st.heated + 1) +
+          ' (' + catalog[seq.blocks[st.heated].type].title + '), which ' +
+          'heats: put it first, before any heater');
+      if ((t === 'heat' && p.target !== 'off' && p.target !== 0) || t === 'swap')
+        if (st.heated === null) st.heated = i;
       if (t === 'home') { st.homed = true; return; }
       if (cat.moves && !st.homed)
         err('home_first', i, b, 'moves before the printer is homed; put a ' +
@@ -238,6 +251,9 @@
       if (t === 'prime_line' && !st.probed)
         err('probe_first', i, b, 'comes before any Z check or bed mesh; ' +
           'the nozzle height isn\'t known yet');
+      if (t === 'z_nudge' && !st.probed)
+        err('nudge_after_probe', i, b, 'comes before any Z check or bed ' +
+          'mesh: put it after the one that sets the Z offset');
       if (t === 'swap') {
         if (st.nozHi !== null) st.nozHi = Math.max(st.nozHi, nozzlePrint);
         cur = mins.first;
@@ -264,9 +280,29 @@
     return out;
   }
 
+  // safety.py lowers_bed
+  function lowersBed(p) {
+    var lower = p.lower === undefined ? 'by_lift' : p.lower;
+    var lift = p.lift === undefined ? 10 : Number(p.lift);
+    return lower === 'to_bottom' || lift > 0;
+  }
+
   function checkEnd(seq, catalog) {
-    var issues = [], off = {nozzle: false, bed: false};
+    var issues = [], off = {nozzle: false, bed: false}, lowered = false;
     seq.blocks.forEach(function (b, i) {
+      var cat = catalog[b.type], nm = name(i, b, catalog);
+      if (cat.box && !lowered)
+        issues.push(issue('error', 'end_lowered', nm + ': goes into the ' +
+          'purge box before the bed is lowered; put Retract, lift and park ' +
+          '(the bed down) before it', i));
+      if (cat.hot && off.nozzle)
+        issues.push(issue('error', 'end_hot', nm + ': the nozzle is already ' +
+          'off here; put it before Heaters off', i));
+      if ((b.type === 'cool_bed' || b.type === 'notify') && !off.nozzle)
+        issues.push(issue('warning', 'end_after_off', nm + ': the nozzle is ' +
+          'still on here; put it after Heaters off', i));
+      if (b.type === 'park_end' && lowersBed(b.params)) lowered = true;
+      if (b.type === 'cool_bed') off.bed = true;
       if (b.type === 'heaters_off') {
         var w = b.params.which;
         if (w === 'both' || w === 'nozzle') off.nozzle = true;
@@ -283,11 +319,38 @@
     return issues;
   }
 
+  // safety.py check_swap: the colour change's set nozzle temperature
+  function checkSwap(seq, catalog, fileInfo, limits) {
+    var issues = [];
+    seq.blocks.forEach(function (b, i) {
+      var t = b.params.temp;
+      if (b.type !== 'ifs_swap' || t === undefined || t === 'auto') return;
+      var need = Number(limits.nozzle_min_extrude), why = ' (min_extrude_temp)';
+      if (fileInfo) {
+        var types = fileInfo.types || [];
+        (fileInfo.tools_used || []).forEach(function (k) {
+          var mat = k >= 0 && k < types.length ? types[k] : '';
+          var m = MATERIAL_MIN[family(mat)] || 0;
+          if (m > need) { need = m; why = ' (T' + k + '\'s ' + mat + ')'; }
+        });
+      }
+      var nm = name(i, b, catalog);
+      if (t < need)
+        issues.push(issue('error', 'swap_temp', nm + ': ' + t + ' C is below ' +
+          need + ' C' + why + ': the new filament would be pushed through too cold', i));
+      if (t > limits.nozzle_max)
+        issues.push(issue('error', 'limits', nm + ': ' + t + ' C is above ' +
+          'the nozzle\'s ' + limits.nozzle_max + ' C', i));
+    });
+    return issues;
+  }
+
   // slots: the file's start materials (safety.py / ifslane.start_materials)
   function check(seq, catalog, fileInfo, limits, defaults, slots) {
     if (seq.kind === 'start')
       return checkStart(seq, catalog, fileInfo, limits, defaults, slots || null);
     if (seq.kind === 'end') return checkEnd(seq, catalog);
+    if (seq.kind === 'swap') return checkSwap(seq, catalog, fileInfo, limits);
     return [];
   }
 

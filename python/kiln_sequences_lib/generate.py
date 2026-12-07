@@ -40,7 +40,10 @@ import hashlib
 from . import VERSION
 from .blocks import CATALOG, KINDS, LIVE_PARAMS, LIVE_VARS, SETTINGS
 from .blocks import kiln_default
-from .learn import END_BASE, END_DONE, START_DONE, block_code, park_end_way
+from .constants import MATERIAL_MIN_EXTRUDE
+from .ifslane import FAMILIES, family, parse_color
+from .learn import END_BASE, END_DONE, START_DONE, block_code, mark_args
+from .learn import park_end_way
 
 HEADER = """\
 # kiln-sequences %(version)s: generated, do not edit. Edit the sequences on
@@ -171,6 +174,14 @@ START_EPILOGUE = ("  _KILN_SEQ_MARK B=%d C=0\n" % START_DONE) + """\
     NOZZLE_GUARD ARM=1
   {% endif %}
 """
+# With a "Nozzle guard off" block (a file's own sequence only): not armed
+START_EPILOGUE_NO_GUARD = ("  _KILN_SEQ_MARK B=%d C=0\n" % START_DONE) + """\
+  _KILN_SEQ_START_END MM={owed}
+  _PRINT_STATUS
+  {% if 'ad5x_nozzle_guard' in printer %}
+    RESPOND MSG="Kiln Sequences: nozzle guard not armed for this print"
+  {% endif %}
+"""
 
 WHEN_JINJA = {"always": None, "change": "change", "no_change": "not change"}
 # Whether a swap block leaves the purge's retraction (owed). The swap block
@@ -271,7 +282,176 @@ Z_MODE_ARG = "{(' MODE=' ~ zcheck) if zcheck else ''}"
 Z_FILE_ARG = "{' FILE=1' if zfile else ''}"
 
 
-def start_block_lines(b, settings, i=0, live=()):
+def passes_arg(p):
+    """_NOZZLE_BRUSH's PASSES= (plugin API 1.18; an older Kiln's
+    _NOZZLE_BRUSH takes no parameters and ignores it): none for auto,
+    which leaves Kiln's own choice (variable_material_passes, else 1)."""
+    v = p.get("passes", "auto")
+    return "" if v == "auto" else " PASSES=%d" % int(v)
+
+
+# The prime line's values for this print (_PRIME_LINE's variables): the
+# config's (local.cfg included: configfile.settings has the merged
+# config; the variables now when it doesn't say), read when the start is
+# rendered. Every value is written before the line, the set one or the
+# config's, and the config's again after it: a value of this print never
+# stays for the next one (Kiln's own start or another sequence).
+PRIME_LINE_READ = [
+    "{% set plv = printer['gcode_macro _PRIME_LINE'] %}",
+    "{% set plc = printer.configfile.settings['gcode_macro _prime_line']|default({}) %}",
+    "{% set pl_on = plc.variable_prime_line|default(plv.prime_line|default(1))|int %}",
+    "{% set pl_length = plc.variable_length|default(plv.length|default(60))|float %}",
+    "{% set pl_flow = plc.variable_flow|default(plv.flow|default(1.0))|float %}",
+    "{% set pl_speed = plc.variable_speed|default(plv.speed|default(600))|float %}",
+]
+PRIME_LINE_VARS = ("prime_line", "length", "flow", "speed")
+
+
+def prime_line_sets(p):
+    """SET_GCODE_VARIABLE lines for _PRIME_LINE's values: the block's p
+    (auto: the config's), {} for the config's (after the line)."""
+    out = []
+    for var in PRIME_LINE_VARS:
+        if var == "prime_line":
+            v = "0" if p.get("line", "on") == "off" else "{pl_on}"
+        else:
+            x = p.get(var, "auto")
+            v = "{pl_%s}" % var if x == "auto" else repr(float(x))
+        out.append("SET_GCODE_VARIABLE MACRO=_PRIME_LINE VARIABLE=%s VALUE=%s"
+                   % (var, v))
+    return out
+
+
+def tool_map_lines(seq):
+    """IFS_MAP_TOOL lines of a start's Check the loaded spools blocks
+    (their t0-t3 other than keep), [] when none maps."""
+    out = []
+    for b in seq["blocks"]:
+        if b["type"] != "check_spools":
+            continue
+        for t in range(4):
+            slot = b["params"].get("t%d" % t, "keep")
+            if slot != "keep":
+                out.append("  IFS_MAP_TOOL TOOL=%d SLOT=%d" % (t, int(slot)))
+    if not out:
+        return []
+    return ["{% if 'ifs' in printer %}"] + out + ["{% endif %}"]
+
+
+def filaments_arg(filaments):
+    """A file's tools for _KILN_SEQ_SPOOLS EXPECT=: tool:FAMILY:RRGGBB,
+    '-' for what the file doesn't say (letters, digits, ':', ',' and '-'
+    only: nothing that ends a G-code parameter or starts a comment)."""
+    out = []
+    for e in filaments or []:
+        try:
+            t, fam, col = int(e[0]), str(e[1] or ""), str(e[2] or "")
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not 0 <= t <= 3:
+            continue
+        fam = fam if fam in FAMILIES else "-"
+        rgb = parse_color(col)
+        out.append("%d:%s:%s" % (t, fam, "%02X%02X%02X" % rgb if rgb
+                                  else "-"))
+    return ",".join(out)
+
+
+def spools_line(p, filaments):
+    line = "_KILN_SEQ_SPOOLS TOOL={tool} NOZZLE={nozzle} TOL=%d COLOUR=%d" % (
+        p["tolerance"], 1 if p["colour"] == "check" else 0)
+    exp = filaments_arg(filaments)
+    if exp:
+        line += " EXPECT=" + exp
+    return line
+
+
+# Blocks the start and the end share
+SHARED = ("shake", "light", "sound", "aux_fan")
+
+
+def shared_lines(b):
+    t, p = b["type"], b["params"]
+    if t == "shake":
+        return ["_KILN_SEQ_SHAKE N=%d" % p["times"]]
+    if t == "light":
+        return ["{% if 'led chamber_led' in printer %}",
+                "  SET_LED LED=chamber_led WHITE=%s" % _num(
+                    round(p["brightness"] / 100., 2)),
+                "{% endif %}"]
+    if t == "sound":
+        cmd = "M300" if p["sound"] == "beep" else \
+            "PLAY_SOUND EVENT=%s" % p["sound"]
+        return ["{% if 'ad5x_sound' in printer %}", "  " + cmd,
+                "{% endif %}"]
+    if t == "aux_fan":
+        return ["{% if 'fan_generic chamber_fan' in printer %}",
+                "  M106 P2 S%d" % int(round(p["speed"] * 255 / 100.)),
+                "{% else %}",
+                '  RESPOND MSG="Kiln Sequences: no aux fan (fan_generic '
+                'chamber_fan, the aux-fan plugin): skipped"',
+                "{% endif %}"]
+    raise ValueError(t)
+
+
+# The print's file name in a notification (as SAFE_KEY: no '"', ';' or
+# '\', which would break the line; '\x3b' is ';', see py_literal)
+NOTIFY_NAME = ("{printer.print_stats.filename|string|replace('\"', '')"
+               "|replace('\\x3b', '')|replace('\\\\', '')}")
+
+
+def notify_lines(p):
+    msg = p["message"]
+    if p.get("file", "yes") == "yes":
+        msg += ": " + NOTIFY_NAME
+    photo = {"yes": " PHOTO=1", "no": " PHOTO=0"}.get(p.get("photo"), "")
+    out = ["{% if 'gcode_macro NOTIFY' in printer %}",
+           '  NOTIFY MSG="%s"%s' % (msg, photo), "{% endif %}"]
+    if p.get("snapshot") == "yes":
+        out += ["{% if 'gcode_macro KILN_CAMERA_SNAPSHOT' in printer %}",
+                "  KILN_CAMERA_SNAPSHOT", "{% endif %}"]
+    return out
+
+
+def family_jinja(src, dst):
+    """Jinja lines: dst = the material family of the type text src, as
+    ifslane.family (the first word that is a family, else the first word
+    that starts with one; "" unknown). Needs fams (FAMILIES_JINJA)."""
+    return [
+        "{%% set _w = (%s|default('', true)|string|upper).replace('+', ' ')"
+        ".replace('-', ' ').replace('_', ' ').split() %%}" % src,
+        "{% set _f = [] %}",
+        "{% for w in _w %}{% for fm in fams %}{% if not _f and w == fm %}"
+        "{% set _ = _f.append(fm) %}{% endif %}{% endfor %}{% endfor %}",
+        "{% for w in _w %}{% for fm in fams %}{% if not _f and "
+        "w.startswith(fm) %}{% set _ = _f.append(fm) %}{% endif %}"
+        "{% endfor %}{% endfor %}",
+        "{%% set %s = _f[0] if _f else '' %%}" % dst,
+    ]
+
+
+FAMILIES_JINJA = "{%% set fams = %r %%}" % (list(FAMILIES),)
+MINS_JINJA = "{%% set mins = {%s} %%}" % ", ".join(
+    "%r: %d" % (k, v) for k, v in sorted(MATERIAL_MIN_EXTRUDE.items()))
+
+# _KILN_SEQ_SWAP: a set TEMP= is passed only when the slot's material can
+# be pushed at it (constants.MATERIAL_MIN_EXTRUDE); otherwise the IFS's
+# own temperature, with a line (an error here would end the print).
+SWAP_TEMP_CHECK = "".join("  %s\n" % x for x in [
+    FAMILIES_JINJA, MINS_JINJA,
+    "{% set smat = (printer.ifs_materials.slots if 'ifs_materials' in printer else {})[slot|string]|default({}, true) %}",
+] + family_jinja("smat.type", "sfam") + [
+    "{% set need = mins[sfam] if sfam in mins else 0 %}",
+    "{% set temp_ok = temp > 0 and need <= temp %}",
+    "{% if temp > 0 and not temp_ok %}",
+    "  RESPOND TYPE=error MSG=\"Kiln Sequences: slot {slot} holds {sfam}, "
+    "which needs at least {need} C: this colour change runs at the IFS's "
+    "temperature, not at the set {temp} C\"",
+    "{% endif %}",
+])
+
+
+def start_block_lines(b, settings, i=0, live=(), filaments=None):
     t, p = b["type"], b["params"]
     cat = CATALOG[t]
     out = []
@@ -295,6 +475,8 @@ def start_block_lines(b, settings, i=0, live=()):
                 "adaptive": " A=2", "full": " A=1"}[p["mode"]]
     elif t == "purge_box":
         mark = " A=%s Z=%s" % (_num(p["length"]), _num(p["speed"]))
+    else:
+        mark = mark_args(b)
     out += pre
     out.append(mark_line(i, b, mark))
     status = b.get("status", cat.get("status", ""))
@@ -341,7 +523,7 @@ def start_block_lines(b, settings, i=0, live=()):
                 "G1 E%s F%s" % (_num(p["length"]), _num(p["speed"])),
                 "M82", "G92 E0", "_PURGE_WIPE"]
     elif t == "brush":
-        out.append("_NOZZLE_BRUSH")
+        out.append("_NOZZLE_BRUSH" + passes_arg(p))
     elif t == "swap":
         # Only when the first colour changes (change implies ifs_load), so
         # a swap with nothing to do leaves no mark (learn.py would take its
@@ -378,9 +560,26 @@ def start_block_lines(b, settings, i=0, live=()):
         out.append("_PRINT_START_CHECK")
     elif t == "prime_line":
         out += ["G90", "G1 Y{box_out} F12000", "G92 E0",
-                "{% if 'gcode_macro _PRIME_LINE' in printer %}",
-                "  SET_GCODE_VARIABLE MACRO=_PRIME_LINE VARIABLE=owed VALUE={owed}",
-                "  _PRIME_LINE", "{% endif %}"]
+                "{% if 'gcode_macro _PRIME_LINE' in printer %}"]
+        out += ["  " + x for x in PRIME_LINE_READ]
+        out.append("  SET_GCODE_VARIABLE MACRO=_PRIME_LINE VARIABLE=owed "
+                   "VALUE={owed}")
+        out += ["  " + x for x in prime_line_sets(p)]
+        out.append("  _PRIME_LINE")
+        out += ["  " + x for x in prime_line_sets({})]
+        out.append("{% endif %}")
+    elif t == "check_spools":
+        out.append(spools_line(p, filaments))
+    elif t == "purge_full":
+        out.append("_KILN_SEQ_PURGE_CHECK LIMIT=%d" % p["limit"])
+    elif t == "z_nudge":
+        out.append("_KILN_SEQ_Z_NUDGE MM=%s" % _num(p["mm"]))
+    elif t == "guard_off":
+        # The epilogue leaves NOZZLE_GUARD ARM=1 out (start_macro)
+        out.append('RESPOND MSG="Kiln Sequences: this print runs without '
+                   'the nozzle guard (this file\'s own sequence)"')
+    elif t in SHARED:
+        out += shared_lines(b)
     elif t == "dwell":
         # A cancel point after it, as after every other wait
         out += ["M400", "G4 P%d" % (p["seconds"] * 1000),
@@ -410,7 +609,23 @@ FIRST_COLOUR_NOTES = """\
 """
 
 
-def start_macro(name, seq, label, seq_n=0):
+def start_macro(name, seq, label, seq_n=0, filaments=None):
+    """The start sequence as a macro. filaments: a file's tools as
+    store.filaments() keeps them ([tool, family, colour]), for its Check
+    the loaded spools block; None for the default. A Check block that maps
+    tools makes two macros: name maps them (IFS_MAP_TOOL) and runs
+    name_RUN, which reads the tool map when it starts (a macro reads
+    printer.* once, when it is rendered)."""
+    maps = tool_map_lines(seq)
+    if maps:
+        wrapper = "[gcode_macro %s]\ngcode:\n%s  %s_RUN {rawparams}\n" % (
+            name, "".join("  %s\n" % x for x in maps), name)
+        return wrapper + "\n" + start_macro_body(name + "_RUN", seq, label,
+                                                  seq_n, filaments)
+    return start_macro_body(name, seq, label, seq_n, filaments)
+
+
+def start_macro_body(name, seq, label, seq_n=0, filaments=None):
     s = dict((k, v["default"]) for k, v in SETTINGS.items())
     s.update(seq.get("settings") or {})
     swaps = [b for b in seq["blocks"] if b["type"] == "swap"]
@@ -427,8 +642,11 @@ def start_macro(name, seq, label, seq_n=0):
         body += FIRST_COLOUR_NOTES
     for i, b in enumerate(seq["blocks"]):
         body += "".join("  %s\n" % ln for ln in start_block_lines(
-            b, s, i, live))
-    body += START_EPILOGUE
+            b, s, i, live, filaments))
+    if any(b["type"] == "guard_off" for b in seq["blocks"]):
+        body += START_EPILOGUE_NO_GUARD
+    else:
+        body += START_EPILOGUE
     return "[gcode_macro %s]\ngcode:\n%s" % (name, body)
 
 
@@ -457,22 +675,65 @@ def end_block_lines(b):
         return ["G4 P%d" % (p["seconds"] * 1000)]
     if t == "custom":
         return p["gcode"].split("\n")
+    if t == "brush_end":
+        return ["_KILN_SEQ_END_BRUSH" + passes_arg(p)]
+    if t == "unload":
+        return ["_KILN_SEQ_UNLOAD"]
+    if t == "cool_bed":
+        out = ["M140 S0"]
+        if p["fan"] == "on":
+            out.append("M106 S255")
+        out.append("_KILN_SEQ_COOL MAXIMUM=%d MINUTES=%d" % (
+            p["temp"], p["minutes"]))
+        if p["fan"] == "on":
+            out.append("M106 S0")
+        if p["beep"] == "on":
+            out += ["{% if 'ad5x_sound' in printer %}", "  M300",
+                    "{% endif %}"]
+        return out
+    if t == "notify":
+        return notify_lines(p)
+    if t in SHARED:
+        return shared_lines(b)
     raise ValueError("not an end block: %s" % t)
 
 
+# Kiln's PRINT_END (ad5x.cfg) around the blocks: _KILN_MOTION_RESET (plugin
+# API 1.18: speed and flow factor 100 %, the config's velocity limits)
+# before the park, so before the first block, which may move; and
+# _RESTORE_Z_OFFSET (drift 0, the live Z offset back to the saved one)
+# after the park and the motors, so after the last block. Each only when
+# that Kiln has it: _KILN_MOTION_RESET is from v1.2.2 (plugin API 1.18);
+# _RESTORE_Z_OFFSET is in v1.2.0 and v1.2.1 (not in every v1.2.0 rc).
+END_PRE = ["{% if 'gcode_macro _KILN_MOTION_RESET' in printer %}",
+           "  _KILN_MOTION_RESET", "{% endif %}"]
+END_POST = ["{% if 'gcode_macro _RESTORE_Z_OFFSET' in printer %}",
+            "  _RESTORE_Z_OFFSET", "{% endif %}"]
+
+
 def end_macro(name, seq):
-    lines = ["M400"]
+    lines = ["M400"] + END_PRE
     for i, b in enumerate(seq["blocks"]):
         way = park_end_way(b["params"]) if b["type"] == "park_end" else 0
-        lines.append(mark_line(END_BASE + i, b, " W=%d" % way if way else ""))
+        extra = " W=%d" % way if way else mark_args(b)
+        lines.append(mark_line(END_BASE + i, b, extra))
         lines += end_block_lines(b)
     lines.append("_KILN_SEQ_MARK B=%d C=0" % END_DONE)
+    lines += END_POST
     lines.append("_KILN_START_DONE RESET=1")
     return "[gcode_macro %s]\ngcode:\n%s" % (
         name, "".join("  %s\n" % ln for ln in lines))
 
 
 # --- Colour change --------------------------------------------------------
+
+def swap_temp(seq):
+    """The colour change's set nozzle temperature (IFS_SWAP TEMP=), 0 for
+    the IFS's own. Not in swap_args: _KILN_SEQ_SWAP checks it against the
+    slot's material first."""
+    t = seq["blocks"][0]["params"].get("temp", "auto")
+    return 0 if t == "auto" else int(t)
+
 
 def swap_args(seq):
     """IFS_SWAP's extra parameters for a colour change sequence."""
@@ -625,6 +886,164 @@ gcode:
     {% endif %}
   {% endif %}
 
+# The purge box's fill (Purge box full check): Moonraker adds each
+# finished print's estimated purge at the box to the save variable
+# kiln_seq_purge_mm (service.purge_count_gcode); over LIMIT mm the print
+# stops before anything heats. KILN_SEQ_PURGE_EMPTIED starts it again.
+[gcode_macro _KILN_SEQ_PURGE_CHECK]
+gcode:
+  {% set limit = params.LIMIT|default(2000)|float %}
+  {% set mm = printer.save_variables.variables.kiln_seq_purge_mm|default(0)|float if 'save_variables' in printer else 0 %}
+  {% if mm > limit %}
+    { action_raise_error("Kiln Sequences: empty the purge box. About %d mm of filament went into it since it was last emptied (the limit is %d mm). Then run KILN_SEQ_PURGE_EMPTIED (or Reset on the Kiln Sequences page, Settings) and start the print again" % (mm, limit)) }
+  {% else %}
+    RESPOND MSG="Kiln Sequences: purge box about {mm|int} of {limit|int} mm full"
+  {% endif %}
+
+[gcode_macro KILN_SEQ_PURGE_EMPTIED]
+description: Kiln Sequences: the purge box was emptied (its count of purged filament back to 0)
+gcode:
+  SAVE_VARIABLE VARIABLE=kiln_seq_purge_mm VALUE=0
+  RESPOND MSG="Kiln Sequences: purge box count back to 0"
+
+# First-layer Z nudge: MM= (-0.20..0.20) added to the live Z offset for
+# this print only (_SET_GCODE_OFFSET, plugin API 1.13: not saved), and to
+# _CHECK_Z_APPLY's drift, so a SET_GCODE_OFFSET that saves the offset
+# saves it without the nudge. The print end's _RESTORE_Z_OFFSET (Kiln's
+# PRINT_END, CANCEL_PRINT and this plugin's end) puts the saved offset
+# back and the drift to 0. Read when it runs: after the Z check or mesh
+# set the offset.
+[gcode_macro _KILN_SEQ_Z_NUDGE]
+gcode:
+  {% set mm = [[params.MM|default(0)|float, -0.2]|max, 0.2]|min %}
+  {% if mm != 0 %}
+    {% set drift = printer['gcode_macro _CHECK_Z_APPLY'].drift|default(0)|float if 'gcode_macro _CHECK_Z_APPLY' in printer else 0 %}
+    _SET_GCODE_OFFSET Z_ADJUST={mm}
+    {% if 'gcode_macro _CHECK_Z_APPLY' in printer %}
+      SET_GCODE_VARIABLE MACRO=_CHECK_Z_APPLY VARIABLE=drift VALUE={drift + mm}
+    {% endif %}
+    RESPOND MSG="Kiln Sequences: first layer Z {'%.2f' % mm} mm for this print (not saved)"
+  {% endif %}
+
+# Shake out the purge box (start and end): out of the box along Y first
+# (Discord report #7: an X move inside the box sweeps the chute lever), to
+# the box's X at its front (Y 220 + dy), then N times into the box and
+# back at the colour change's speeds (ifs.cfg purge_gcode: F3000 in,
+# F12000 out), from _PURGE_BOX_POS (TRASH_OFFSET). Not homed, or no
+# _PURGE_BOX_POS: a line, no move.
+[gcode_macro _KILN_SEQ_SHAKE]
+gcode:
+  {% set th = printer.toolhead %}
+  {% if 'xyz' in th.homed_axes and 'gcode_macro _PURGE_BOX_POS' in printer %}
+    {% set box = printer['gcode_macro _PURGE_BOX_POS'] %}
+    {% set out = 220 + box.dy %}
+    G90
+    G1 Y{out} F{3000 if th.position.y > out else 12000}
+    G1 X{box.x} F12000
+    {% for i in range([[params.N|default(3)|int, 1]|max, 10]|min) %}
+      G1 Y{box.y} F3000
+      G1 Y{out} F12000
+    {% endfor %}
+    M400
+  {% else %}
+    RESPOND MSG="Kiln Sequences: purge box not shaken out (not homed, or no _PURGE_BOX_POS)"
+  {% endif %}
+
+# Brush at the end while the nozzle is hot (after the park lowered the
+# bed): Kiln's _NOZZLE_BRUSH, which goes to the box's front along Y, then
+# X, into the box along Y, and leaves it along Y. PASSES= as the start's
+# brush (plugin API 1.18).
+[gcode_macro _KILN_SEQ_END_BRUSH]
+gcode:
+  {% if 'xyz' in printer.toolhead.homed_axes and 'gcode_macro _NOZZLE_BRUSH' in printer %}
+    _NOZZLE_BRUSH{(' PASSES=' ~ params.PASSES|int) if 'PASSES' in params else ''}
+  {% else %}
+    RESPOND MSG="Kiln Sequences: no brush at the end (not homed, or no _NOZZLE_BRUSH)"
+  {% endif %}
+
+# Unload at the end (IFS_UNLOAD, which ifs.py allows during a print: it
+# cuts at the front, unloads at the box and goes back to where the head
+# was). Skipped with a line when Kiln's IFS module is off or another
+# plugin drives the IFS (printer.ad5x_plugins ifs_owner: Happy Hare,
+# AFC), when bambufy-compat's tool changes run (_NOPOOP_T, as the
+# plugin's T0-T3), when nothing is loaded, the tube is blocked or the
+# printer isn't homed. A failed unload stops the end there, before its
+# Heaters off: a guard armed first switches the heaters and the part fan
+# off a second later (as zmod-compat's END_PRINT does), once the G-code
+# queue is free again.
+[gcode_macro _KILN_SEQ_UNLOAD]
+gcode:
+  {% set ap = printer.ad5x_plugins if 'ad5x_plugins' in printer else {} %}
+  {% set owner = ap.ifs_owner|default('', true)|string %}
+  {% if 'ifs' not in printer or owner %}
+    RESPOND MSG="Kiln Sequences: no unload at the end ({(owner ~ ' drives the IFS') if owner else 'no IFS module'})"
+  {% elif 'gcode_macro _NOPOOP_T' in printer %}
+    RESPOND MSG="Kiln Sequences: no unload at the end (bambufy-compat drives the tool changes)"
+  {% elif not printer.ifs.channel %}
+    RESPOND MSG="Kiln Sequences: no unload at the end (nothing loaded)"
+  {% elif printer.ifs.tube_blocked|default(false) %}
+    RESPOND MSG="Kiln Sequences: no unload at the end (the IFS tube is blocked)"
+  {% elif 'xyz' not in printer.toolhead.homed_axes %}
+    RESPOND MSG="Kiln Sequences: no unload at the end (not homed)"
+  {% else %}
+    SET_GCODE_VARIABLE MACRO=_KILN_SEQ_END_GUARD_CHECK VARIABLE=armed VALUE=1
+    UPDATE_DELAYED_GCODE ID=_KILN_SEQ_END_GUARD DURATION=1
+    IFS_UNLOAD
+    SET_GCODE_VARIABLE MACRO=_KILN_SEQ_END_GUARD_CHECK VARIABLE=armed VALUE=0
+    UPDATE_DELAYED_GCODE ID=_KILN_SEQ_END_GUARD DURATION=0
+  {% endif %}
+
+# The unload's guard: a delayed_gcode's template is rendered when its
+# timer fires, before it waits for the G-code queue, so it only calls
+# the check, which is rendered when it runs (after the end finished or
+# failed): armed 0 after a good unload, 1 after a failed one. The only
+# section of this file that isn't a gcode_macro (Klipper's own
+# delayed_gcode, which kiln-host has too).
+[delayed_gcode _KILN_SEQ_END_GUARD]
+gcode:
+  _KILN_SEQ_END_GUARD_CHECK
+
+[gcode_macro _KILN_SEQ_END_GUARD_CHECK]
+variable_armed: 0
+gcode:
+  {% if armed %}
+    SET_GCODE_VARIABLE MACRO=_KILN_SEQ_END_GUARD_CHECK VARIABLE=armed VALUE=0
+    TURN_OFF_HEATERS
+    M106 S0
+    RESPOND TYPE=error MSG="Kiln Sequences: the IFS unload at the print end failed: heaters and part fan off, the head stays where it is (the rest of the end didn't run). IFS_STATUS shows the IFS state"
+  {% endif %}
+
+# Cool the bed for part removal: wait until the bed is at most MAXIMUM C,
+# at most MINUTES, in 5 s steps that each read the bed (a macro reads
+# printer.* once, when it is rendered). A cancel ends it (ad5x_soak notes
+# a cancel when it arrives, as for the print start's waits).
+[gcode_macro _KILN_SEQ_COOL]
+gcode:
+  {% set t = params.MAXIMUM|default(35)|float %}
+  {% set minutes = [[params.MINUTES|default(20)|int, 1]|max, 60]|min %}
+  RESPOND MSG="Kiln Sequences: cooling the bed to {t|int} C for part removal (at most {minutes} min)"
+  {% for i in range(minutes * 12) %}
+    _KILN_SEQ_COOL_STEP MAXIMUM={t}
+  {% endfor %}
+  _KILN_SEQ_COOL_STEP MAXIMUM={t} LAST=1
+
+[gcode_macro _KILN_SEQ_COOL_STEP]
+gcode:
+  {% if 'ad5x_soak' in printer and printer.ad5x_soak.cancel %}
+    { action_raise_error("Kiln Sequences: bed cooling cancelled") }
+  {% endif %}
+  {% set t = params.MAXIMUM|default(35)|float %}
+  {% set now = printer.heater_bed.temperature %}
+  {% if params.LAST|default(0)|int %}
+    {% if now > t %}
+      RESPOND MSG="Kiln Sequences: the bed is still at {now|round(1)} C (wanted {t|int} C) after the time set"
+    {% else %}
+      RESPOND MSG="Kiln Sequences: the bed is at {now|round(1)} C: the print can come off"
+    {% endif %}
+  {% elif now > t %}
+    G4 P5000
+  {% endif %}
+
 # A block starts (learn.py): one entry [B, t, C, A, Z, W] in log, t the
 # print's time (print_stats total_duration) when this runs. Only while a
 # print runs; RESET=<sequence> starts a new log (run counts them, the
@@ -653,6 +1072,83 @@ gcode:
     {% endif %}
   {% endif %}
 """
+
+# The Check the loaded spools block's macro (built here: it shares the
+# family tables with _KILN_SEQ_SWAP).
+SPOOLS_HELPER = """
+# A file's tools against the IFS slots they load now (the Check the loaded
+# spools block): every slot has filament, the file's material family and,
+# with COLOUR=1, a colour within TOL (RGB distance, 0-441) of the file's.
+# EXPECT=tool:FAMILY:RRGGBB,... (a file's own sequence, '-' not known);
+# without it only the first tool, TOOL=. The first tool's slot's
+# material must extrude at the file's NOZZLE= temperature. Anything wrong
+# stops the print with every problem in the message.
+[gcode_macro _KILN_SEQ_SPOOLS]
+gcode:
+""" + "".join("  %s\n" % x for x in [
+    FAMILIES_JINJA, MINS_JINJA,
+    "{% set nozzle = params.NOZZLE|default(0)|float %}",
+    "{% set tol = params.TOL|default(100)|float %}",
+    "{% set colour = params.COLOUR|default(1)|int %}",
+    "{% set first = params.TOOL|default(-1)|int %}",
+    "{% set expect = params.EXPECT|default('')|string %}",
+    "{% if 'ifs' not in printer %}",
+    "  RESPOND MSG=\"Kiln Sequences: spools not checked (no IFS: Kiln's [ifs] is off)\"",
+    "{% else %}",
+    "  {% set ifs = printer.ifs %}",
+    "  {% set mats = printer.ifs_materials.slots if 'ifs_materials' in printer else {} %}",
+    "  {% set loaded = ifs.loaded_channels|default([], true) %}",
+    "  {% set ins = ifs.inserted|default([], true) %}",
+    "  {% set tools = [] %}",
+    "  {% if expect %}",
+    "    {% for e in expect.split(',') %}",
+    "      {% set q = e.split(':') %}",
+    "      {% set _ = tools.append([q[0]|int, q[1], q[2]]) %}",
+    "    {% endfor %}",
+    "  {% elif first >= 0 %}",
+    "    {% set _ = tools.append([first, '-', '-']) %}",
+    "  {% endif %}",
+    "  {% set bad = [] %}",
+    "  {% set notes = [] %}",
+    "  {% for t in tools %}",
+    "    {% set slot = ifs.tool_map[t[0]|string]|default(t[0] + 1)|int %}",
+    "    {% set m = mats[slot|string]|default({}, true) %}",
+] + ["    " + x for x in family_jinja("m.type", "sfam")] + [
+    "    {% set c = (m.color|default('', true)|string).strip().lstrip('\\x23') %}",
+    "    {% set c = c[:6] if c|length == 8 else c %}",
+    "    {% set chex = c|length == 6 and c.upper().strip('0123456789ABCDEF') == '' %}",
+    "    {% set has_i = ins[slot - 1] if 0 < slot <= ins|length else none %}",
+    "    {% set empty = has_i is not none and not has_i and slot not in loaded %}",
+    "    {% if empty %}",
+    "      {% set _ = bad.append('T%d loads slot %d, which is empty' % (t[0], slot)) %}",
+    "    {% else %}",
+    "      {% if t[1] != '-' and sfam and sfam != t[1] %}",
+    "        {% set _ = bad.append('T%d wants %s, slot %d has %s' % (t[0], t[1], slot, m.type)) %}",
+    "      {% elif t[1] != '-' and not sfam %}",
+    "        {% set _ = notes.append('T%d: slot %d has no material set, not compared' % (t[0], slot)) %}",
+    "      {% endif %}",
+    "      {% if colour and t[2] != '-' and chex %}",
+    "        {% set d = ((t[2][0:2]|int(0, 16) - c[0:2]|int(0, 16)) ** 2 + (t[2][2:4]|int(0, 16) - c[2:4]|int(0, 16)) ** 2 + (t[2][4:6]|int(0, 16) - c[4:6]|int(0, 16)) ** 2) ** 0.5 %}",
+    "        {% if d > tol %}",
+    "          {% set _ = bad.append('T%d wants colour %s, slot %d has %s (distance %d, at most %d)' % (t[0], t[2], slot, c.upper(), d, tol)) %}",
+    "        {% endif %}",
+    "      {% endif %}",
+    "      {% set need = mins[sfam] if sfam in mins else 0 %}",
+    "      {% if t[0] == first and nozzle > 0 and need > nozzle %}",
+    "        {% set _ = bad.append('slot %d (T%d) holds %s, which needs at least %d C, the file prints at %d C' % (slot, t[0], m.type, need, nozzle)) %}",
+    "      {% endif %}",
+    "    {% endif %}",
+    "  {% endfor %}",
+    "  {% for x in notes %}",
+    "    RESPOND MSG=\"Kiln Sequences: {x}\"",
+    "  {% endfor %}",
+    "  {% if bad %}",
+    "    { action_raise_error(\"Kiln Sequences: the loaded spools don't match this print: \" ~ bad|join('. ') ~ \". Load the right spools or map the tools (IFS_MAP_TOOL TOOL= SLOT=, or the IFS lane on the Kiln Sequences page), then start the print again\") }",
+    "  {% elif tools %}",
+    "    RESPOND MSG=\"Kiln Sequences: spools checked ({tools|length} tool(s))\"",
+    "  {% endif %}",
+    "{% endif %}",
+])
 
 # The file name in a RESPOND line: Klipper cuts a G-code line at ';' before
 # it reads the quotes (gcode.py), and '"' or a trailing '\' would leave the
@@ -701,12 +1197,17 @@ def dispatchers(use, with_tools):
         "gcode:\n" + _pick(False) +
         "  {f.end if f else '_KILN_SEQ_END_DEFAULT'}\n")
     out.append(
-        "# A colour change with the print's settings (flush, rounds, purge)\n"
+        "# A colour change with the print's settings (flush, rounds, purge,\n"
+        "# the nozzle temperature: TEMP= only when the slot's material can\n"
+        "# be pushed at it, else the IFS's own, with a line)\n"
         "[gcode_macro _KILN_SEQ_SWAP]\n"
         "gcode:\n" + _pick(False) +
         "  {% set tool = params.TOOL|int %}\n"
-        "  IFS_SWAP CHANNEL={printer.ifs.tool_map[tool|string]} "
-        "{f.swap if f else reg.swap_default}\n")
+        "  {% set slot = printer.ifs.tool_map[tool|string] %}\n"
+        "  {% set temp = (f.temp|default(0) if f else reg.swap_temp|default(0))|int %}\n"
+        + SWAP_TEMP_CHECK +
+        "  IFS_SWAP CHANNEL={slot} {f.swap if f else reg.swap_default}"
+        "{(' TEMP=' ~ temp) if temp_ok else ''}\n")
     if use.get("start"):
         out.append(
             "# Use switch on for the start: the slicer's PRINT_START (and\n"
@@ -766,16 +1267,22 @@ def generate(store, use=None, with_tools=True):
                "start": "_KILN_SEQ_START_DEFAULT",
                "end": "_KILN_SEQ_END_DEFAULT",
                "swap": swap_args(d_swap)}
+        if swap_temp(d_swap):
+            rec["temp"] = swap_temp(d_swap)
         if seqs.get("start"):
             rec["start"] = "_KILN_SEQ_START_" + fid
             label = "start for " + "".join(
                 c for c in name if c.isalnum() or c in " ._-()/")[:60]
-            macros.append(start_macro(rec["start"], seqs["start"], label, n))
+            macros.append(start_macro(rec["start"], seqs["start"], label, n,
+                                      entry.get("filaments")))
         if seqs.get("end"):
             rec["end"] = "_KILN_SEQ_END_" + fid
             macros.append(end_macro(rec["end"], seqs["end"]))
         if seqs.get("swap"):
             rec["swap"] = swap_args(seqs["swap"])
+            rec.pop("temp", None)
+            if swap_temp(seqs["swap"]):
+                rec["temp"] = swap_temp(seqs["swap"])
         files_map[name] = rec
     parts.append(
         "[gcode_macro _KILN_SEQ_FILES]\n"
@@ -784,6 +1291,7 @@ def generate(store, use=None, with_tools=True):
         "variable_use_swap: %d\n"
         "variable_use_end: %d\n"
         "variable_swap_default: %s\n"
+        "%s"
         "variable_files: %s\n"
         "variable_ok: []\n"
         "variable_live: []\n"
@@ -794,8 +1302,10 @@ def generate(store, use=None, with_tools=True):
         "{files|length} file(s) with their own sequences, {ok|length} "
         "confirmed unchanged\"\n" % (
             gen, use["start"], use["swap"], use["end"],
-            py_literal(swap_args(d_swap)), py_literal(files_map)))
+            py_literal(swap_args(d_swap)),
+            ("variable_swap_temp: %d\n" % swap_temp(d_swap))
+            if swap_temp(d_swap) else "", py_literal(files_map)))
     parts.extend(macros)
-    parts.append(HELPERS)
+    parts.append(HELPERS + SPOOLS_HELPER)
     parts.append(dispatchers(use, with_tools))
     return "\n".join(parts)

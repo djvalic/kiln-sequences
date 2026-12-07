@@ -176,7 +176,8 @@ class Component(unittest.TestCase):
         self.assertNotIn("http", html.split("<body>")[0].replace(
             "http-equiv", ""))      # nothing from the internet
         for n in ("state", "files", "file", "check", "save", "reset",
-                  "settings", "apply", "map_tool", "menu", "learned"):
+                  "settings", "apply", "map_tool", "menu", "learned",
+                  "purge"):
             self.assertTrue(self.ep(n)["auth"], n)
         self.assertIn("kiln_sequences_link", self.srv.remote)
 
@@ -414,6 +415,46 @@ class PrintEvents(unittest.TestCase):
         with self.assertRaises(ServerError):
             self.call("learned", {"action": "x"})
 
+
+    def test_purge_count(self):
+        """No Purge box full check saved: nothing counted. With one: each
+        print's purge at the box is added at its end (a completed one's
+        colour changes too); Reset sends 0."""
+        self.job("started")
+        self.job("complete")
+        self.assertFalse([g for g in self.kl.gcode if "kiln_seq_purge_mm"
+                          in g])
+        self.assertIsNone(self.call("state")["purge"]["limit"])
+        f = self.call("file", {"filename": "slug.gcode"})
+        seq = kseq.deep(f["sequences"]["start"])
+        seq["blocks"].insert(0, {"type": "purge_full",
+                                 "params": {"limit": 1500}})
+        self.call("save", {"target": "default", "kind": "start",
+                           "sequence": seq})
+        self.assertEqual(self.call("state")["purge"],
+                         {"mm": 0.0, "limit": 1500})
+        self.kl.gcode.clear()
+        self.status["save_variables"]["variables"]["kiln_seq_purge_mm"] = 100
+        # The first colour already in the nozzle (slot 1 for T0): no purge
+        self.job("started")
+        self.job("complete")
+        self.assertFalse([g for g in self.kl.gcode if "kiln_seq_purge_mm"
+                          in g])
+        # Slot 2 in the nozzle when it starts: the first colour's purge,
+        # even when the nozzle holds slot 1 by the end
+        self.status["ifs"]["channel"] = 2
+        self.job("started")
+        self.status["ifs"]["channel"] = 1
+        self.job("cancelled")
+        g = [x for x in self.kl.gcode if "kiln_seq_purge_mm" in x]
+        self.assertEqual(len(g), 1)
+        self.assertGreater(int(g[0].split("VALUE=")[1]), 150)
+        self.kl.gcode.clear()
+        self.call("purge", {"action": "reset"})
+        self.assertEqual(self.kl.gcode, [
+            "SAVE_VARIABLE VARIABLE=kiln_seq_purge_mm VALUE=0"])
+        with self.assertRaises(ServerError):
+            self.call("purge", {"action": "x"})
 
 if __name__ == "__main__":
     unittest.main()
