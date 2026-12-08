@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased (0.3.1)
+## 0.3.2
+
+- **Fix: the "Cancel & pause" tab tells how a pause works on your Kiln
+  OS.** It said "PAUSE stops where the head is: no park", which is wrong
+  from Kiln OS v1.2.2 (plugin API 1.19): there a pause parks the head
+  over the purge box and RESUME heats, primes, brushes and goes back.
+  The tab now reads Kiln's `_KILN_PAUSE_PARK` settings and says what this
+  printer does:
+  - park on: the retract, how far the bed goes down, the standby
+    temperature (when set), the prime and the brush, as set in
+    `local.cfg`;
+  - park switched off (`enable: False`): the head stays where it is;
+  - Kiln OS v1.2.0 / v1.2.1: no park, as before, and that v1.2.2 parks;
+  - version unknown: both ways.
+  Nothing the plugin generates changes: it never pauses, and its blocks
+  and time estimates don't count a pause. Still works from the same
+  Kiln OS as before (`requires_os` unchanged).
+
+## 0.3.1
 
 - **Fix: an update of the plugin now reaches the generated macros.**
   sequences.cfg was only rewritten when something was saved (or T0-T3

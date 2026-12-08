@@ -49,7 +49,9 @@ per sequence.
   colour in the nozzle under it, and the overhead (time and filament
   outside the model).
 - **Cancel and pause** are shown read-only: what a cancel does at each
-  step.
+  step, and what pause and resume do on your printer (from Kiln OS
+  v1.2.2 a pause parks the head over the purge box; before, it stops
+  where the head is).
 
 The page refuses unsafe sequences, and so does the printer side before it
 writes anything:

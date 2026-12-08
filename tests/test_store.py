@@ -34,6 +34,10 @@ file.
   store with the new generator, the saved sequences and T0-T3 kept; an
   unchanged file isn't written; never during a print or without a status;
   a store that fails a rule leaves both files.
+- Pause text (v0.3.2): Kiln OS v1.2.2 (plugin API 1.19) parks a pause over
+  the purge box; the "Cancel & pause" tab says so from _KILN_PAUSE_PARK's
+  variables, says "no park" below 1.19 or with the park switched off, and
+  names both ways when nothing tells which Kiln it is.
 
 usage: python3 tests/test_store.py
 """
@@ -48,7 +52,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kseq  # noqa: E402
 
 from kiln_sequences_lib import blocks, gcodefile, ifslane, navi  # noqa: E402
-from kiln_sequences_lib import VERSION, generate, store  # noqa: E402
+from kiln_sequences_lib import VERSION, generate, service, store  # noqa: E402
 from kiln_sequences_lib.service import Service  # noqa: E402
 
 SLUG_SRC = kseq.fixture("slug_curled_up_NOBRIMS.gcode")
@@ -927,6 +931,102 @@ class Navi(unittest.TestCase):
             f.write("#[include /data/ad5x/plugins/sequences/plugi[n].cfg]\n"
                     "[include /data/ad5x/plugins/notify/plugi[n].cfg]\n")
         self.assertFalse(navi.plugin_enabled(self.d, "sequences"))
+
+
+class PauseText(unittest.TestCase):
+    """The pause words follow what the printer has (v0.3.2)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.svc = Service(os.path.join(self.d, "config"),
+                           os.path.join(self.d, "gcodes"),
+                           os_release=os.path.join(self.d, "none"))
+        self.st = kseq.load_status()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def text(self, st):
+        return " ".join(self.svc.state(st)["pause"])
+
+    def test_old_kiln_no_park(self):
+        for api in ("1.13", "1.17", "1.18"):
+            st = kseq.deep(self.st)
+            st["ad5x_plugins"]["api_version"] = api
+            t = self.text(st)
+            self.assertIn("PAUSE stops where the head is: no park", t)
+            self.assertIn("From Kiln OS v1.2.2 (plugin API 1.19)", t)
+            self.assertNotIn("parks the head over the purge box, so", t)
+
+    def test_park_from_macro(self):
+        st = kseq.deep(self.st)
+        st["ad5x_plugins"]["api_version"] = "1.19"
+        st["gcode_macro _KILN_PAUSE_PARK"] = dict(
+            service.PAUSE_PARK_DEFAULTS)
+        t = self.text(st)
+        self.assertIn("PAUSE parks the head over the purge box", t)
+        self.assertIn("retracts 1 mm", t)
+        self.assertIn("bed goes down 5 mm", t)
+        self.assertIn("primes 2 mm at the box (the retract back plus 1 mm), "
+                      "brushes the nozzle", t)
+        self.assertNotIn("no park", t)
+        self.assertNotIn("min paused", t)       # standby_temp 0: none
+        # The owner's settings (local.cfg) are what the page says
+        st["gcode_macro _KILN_PAUSE_PARK"].update(
+            retract=0.0, lift=10.0, standby_temp=180, standby_wait=5,
+            prime=1.5, wipe=False)
+        t = self.text(st)
+        self.assertNotIn("retracts", t)
+        self.assertIn("bed goes down 10 mm", t)
+        self.assertIn("after 5 min paused the nozzle goes down to 180 C", t)
+        self.assertIn("primes 1.5 mm at the box and travels back", t)
+        self.assertNotIn("brushes", t)
+
+    def test_park_switched_off(self):
+        """enable: False wins over the API: the head stays where it is."""
+        st = kseq.deep(self.st)
+        st["ad5x_plugins"]["api_version"] = "1.19"
+        st["gcode_macro _KILN_PAUSE_PARK"] = dict(
+            service.PAUSE_PARK_DEFAULTS, enable=False)
+        t = self.text(st)
+        self.assertIn("PAUSE stops where the head is", t)
+        self.assertIn("switched off", t)
+        self.assertNotIn("parks the head", t)
+
+    def test_api_119_without_macro_status(self):
+        """1.19 reported but the macro's variables not read: Kiln's
+        defaults."""
+        st = kseq.deep(self.st)
+        st["ad5x_plugins"]["api_version"] = "1.19"
+        self.assertIn("PAUSE parks the head over the purge box",
+                      self.text(st))
+
+    def test_unknown_names_both(self):
+        st = kseq.deep(self.st)
+        del st["ad5x_plugins"]
+        t = self.text(st)
+        self.assertIn("Kiln OS v1.2.2 and later", t)
+        self.assertIn("On older Kiln OS, PAUSE stops where the head is", t)
+
+    def test_queried(self):
+        self.assertIn("gcode_macro _KILN_PAUSE_PARK", service.STATUS_OBJECTS)
+
+    def test_defaults_match_kiln(self):
+        """PAUSE_PARK_DEFAULTS and the queried fields are ad5x.cfg's
+        _KILN_PAUSE_PARK variables (KILN_OS=, a v1.2.2 tree)."""
+        tree = os.environ.get("KILN_OS")
+        if not tree:
+            self.skipTest("KILN_OS not set")
+        with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
+            cp = kseq.read_cfg(f.read())
+        sec = "gcode_macro _KILN_PAUSE_PARK"
+        if not cp.has_section(sec):
+            self.skipTest("KILN_OS is older than v1.2.2")
+        import ast
+        have = {k[len("variable_"):]: ast.literal_eval(v)
+                for k, v in cp.items(sec) if k.startswith("variable_")}
+        self.assertEqual(have, service.PAUSE_PARK_DEFAULTS)
+        self.assertEqual(sorted(service.STATUS_OBJECTS[sec]), sorted(have))
 
 
 if __name__ == "__main__":

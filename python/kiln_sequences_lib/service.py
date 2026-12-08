@@ -24,6 +24,11 @@ STATUS_OBJECTS = {
     "ad5x_plugins": ["ifs_owner", "api_version", "enabled", "host"],
     "gcode_macro KILN_Z_MODE": ["mode", "source"],
     "gcode_macro _CHECK_Z_APPLY": ["apply_drift", "auto_max"],
+    # Plugin API 1.19 (Kiln v1.2.2): the pause park's settings, for the
+    # pause text (pause_text); not there before
+    "gcode_macro _KILN_PAUSE_PARK": ["enable", "retract", "lift",
+                                     "standby_temp", "standby_wait",
+                                     "prime", "wipe"],
 }
 
 Z_MODES = ("mesh", "auto", "stock")
@@ -148,16 +153,111 @@ CANCEL_AFTER = (
     "CANCEL_PRINT then switches the heaters and the part fan off, parks the "
     "head at the back with the bed 10 mm lower (never past the bottom), "
     "turns the X, Y and extruder motors off and resets the print's tool map.")
-PAUSE_TEXT = [
+# Pause and resume (the "Cancel & pause" tab). Kiln OS v1.2.2 (plugin API
+# 1.19, Discord report #9) parks a pause over the purge box and RESUME
+# heats, primes, brushes and goes back (ad5x.cfg _KILN_PAUSE,
+# _KILN_PAUSE_PARK, _KILN_RESUME); before, PAUSE was Klipper's and the head
+# stayed where the print stopped. pause_text() picks the words by what the
+# printer has: _KILN_PAUSE_PARK's variables (its enable is the owner's
+# choice in local.cfg), else the plugin API, else words true for both.
+PARK_API = (1, 19)
+PAUSE_START = (
     "A pause asked for during the start takes effect when the whole start "
     "has run: Klipper pauses between G-code commands, and the start is one "
-    "command (PRINT_START).",
+    "command (PRINT_START).")
+PAUSE_SWAP = ("An IFS colour change that is running is finished before a "
+              "pause or a cancel takes effect.")
+PAUSE_NO_PARK = (
     "During the print, PAUSE stops where the head is: no park, heaters stay "
     "on (Kiln's PAUSE is Klipper's; zmod-compat adds the way back from the "
-    "purge box after an M600). RESUME goes on from the same spot.",
-    "An IFS colour change that is running is finished before a pause or a "
-    "cancel takes effect.",
-]
+    "purge box after an M600). RESUME goes on from the same spot.")
+PAUSE_PARK_OFF = (
+    "During the print, PAUSE stops where the head is: this printer has the "
+    "pause park switched off (_KILN_PAUSE_PARK enable: False in local.cfg). "
+    "Heaters stay on, and RESUME goes on from the same spot.")
+PAUSE_PARK_LATER = ("From Kiln OS v1.2.2 (plugin API 1.19) a pause parks the "
+                    "head over the purge box instead.")
+PAUSE_EITHER = (
+    "During the print, PAUSE on Kiln OS v1.2.2 and later (plugin API 1.19) "
+    "parks the head over the purge box, unless the park is switched off, "
+    "and RESUME heats, primes and brushes the nozzle there before it goes "
+    "back over the print. On older Kiln OS, PAUSE stops where the head is, "
+    "with no park, and RESUME goes on from the same spot. Heaters stay on "
+    "in both.")
+# _KILN_PAUSE_PARK's defaults (ad5x.cfg, API 1.19), for a printer that
+# reports 1.19 but whose macro variables weren't read
+PAUSE_PARK_DEFAULTS = {"enable": True, "retract": 1.0, "lift": 5.0,
+                       "standby_temp": 0, "standby_wait": 5, "prime": 1.0,
+                       "wipe": True}
+
+
+def _mm(v):
+    """1.0 -> "1", 2.5 -> "2.5"."""
+    return ("%.2f" % v).rstrip("0").rstrip(".")
+
+
+def pause_park(status, api):
+    """The pause park's settings when this printer's PAUSE parks
+    (_KILN_PAUSE_PARK enable on), {"enable": False} when the owner switched
+    it off, None when this Kiln has no park (API below 1.19), "unknown"
+    when neither the macro nor the API was reported."""
+    v = status.get("gcode_macro _KILN_PAUSE_PARK")
+    if isinstance(v, dict) and v:
+        out = dict(PAUSE_PARK_DEFAULTS)
+        for k, d in PAUSE_PARK_DEFAULTS.items():
+            if k not in v:
+                continue
+            try:
+                out[k] = bool(v[k]) if isinstance(d, bool) else float(v[k])
+            except (TypeError, ValueError):
+                pass
+        return out if out["enable"] else {"enable": False}
+    if api is None:
+        return "unknown"
+    return dict(PAUSE_PARK_DEFAULTS) if api >= PARK_API else None
+
+
+def pause_text(status, api):
+    """The pause and resume paragraphs for this printer (state()["pause"])."""
+    park = pause_park(status, api)
+    if park == "unknown":
+        mid = [PAUSE_EITHER]
+    elif park is None:
+        mid = [PAUSE_NO_PARK + " " + PAUSE_PARK_LATER]
+    elif not park["enable"]:
+        mid = [PAUSE_PARK_OFF]
+    else:
+        r, lift = max(0., min(park["retract"], 10.)), max(park["lift"], 0.)
+        t, wait = park["standby_temp"], park["standby_wait"]
+        p = ("During the print, PAUSE parks the head over the purge box, so "
+             "the nozzle oozes into the box and not onto the print: ")
+        if r > 0:
+            p += "it retracts %s mm, " % _mm(r)
+        p += ("the bed goes down %s mm (at least to Z5, never past the "
+              "bottom), and the head goes into the box the safe way. "
+              % _mm(lift))
+        if t > 0 and wait > 0:
+            p += ("Heaters stay on; after %s min paused the nozzle goes "
+                  "down to %d C when that is below the print's "
+                  "temperature. " % (_mm(wait), int(t)))
+        else:
+            p += "Heaters stay on. "
+        p += ("Not homed, or the bed already at the bottom: the head stays "
+              "where it is.")
+        q = "RESUME heats the nozzle back when needed"
+        pr = max(park["prime"], 0.)
+        if r + pr > 0:
+            q += ", primes %s mm at the box" % _mm(min(r + pr, 20.))
+            if r > 0 and pr > 0:
+                q += " (the retract back plus %s mm)" % _mm(pr)
+        if park["wipe"]:
+            q += ", brushes the nozzle"
+        q += (" and travels back over the print still lifted, then lowers "
+              "onto it and goes on from the same spot. zmod-compat's M600 "
+              "pauses this way too. The settings are _KILN_PAUSE_PARK's "
+              "variables (local.cfg).")
+        mid = [p, q]
+    return [PAUSE_START] + mid + [PAUSE_SWAP]
 
 
 def limits_from(status):
@@ -494,7 +594,7 @@ class Service:
             # Plugin API 1.18 (Kiln v1.2.2): the brush's PASSES= and the
             # print end's motion reset; older: ignored (the page says so)
             "api_118": bool(api and api >= (1, 18)),
-            "pause": PAUSE_TEXT,
+            "pause": pause_text(status, api),
             "cancel_after": CANCEL_AFTER,
             "notes": [self.data["broken"]] if self.data.get("broken") else [],
             "estimates_note": "Times and filament are estimates: the "

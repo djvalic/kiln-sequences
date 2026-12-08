@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.3.1)
+# Kiln Sequences: design (v0.3.2)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -48,6 +48,19 @@ as `macro-pack` / `kiln-macro-pack`). As an official Kiln plugin it uses
   does what it did before where it doesn't (a Jinja `in printer` guard,
   "Z mode" under "Block model"), so neither `requires_os` nor the
   editing API changes for it.
+- **Plugin API 1.19** (Kiln OS v1.2.2) parks a pause over the purge box
+  (`_KILN_PAUSE_PARK`; `RESUME` heats, primes, brushes and goes back).
+  Before, `PAUSE` stopped where the head was. The plugin only describes
+  pause and resume (read-only), so nothing it generates changes; the
+  "Cancel & pause" tab picks its words (`service.pause_text`):
+  - `printer['gcode_macro _KILN_PAUSE_PARK']` read (it is in
+    `STATUS_OBJECTS`): the park with that printer's settings (retract,
+    bed down, standby temperature, prime, brush), or "switched off" when
+    its `enable` is False;
+  - else plugin API 1.19 or later: the park with Kiln's defaults;
+  - else below 1.19: "no park", and that v1.2.2 parks;
+  - else (nothing known): both ways, by Kiln version.
+  `requires_os` doesn't change for it.
 - **Where the version comes from:** `printer.ad5x_plugins.api_version`,
   else `AD5X_PLUGIN_API` in `/usr/lib/os-release`. When neither is known,
   the page is read-only, but the cfg keeps the stored switches.
@@ -127,7 +140,9 @@ Mainsail. On a phone the layout is one column.
   layer. A table shows the overhead (start + changes + end) in time,
   filament and grams, next to the slicer's model time and grams.
 - **Cancel & pause (read-only):** what a cancel does at each start block
-  and how PAUSE / RESUME behave.
+  and how PAUSE / RESUME behave on this printer: parked over the purge
+  box from Kiln OS v1.2.2 (plugin API 1.19), where the head stopped
+  before ("Plugin API" above).
 - **Settings:**
   - the three use switches: "Use my print start", "Use my colour change",
     "Use my print end";
