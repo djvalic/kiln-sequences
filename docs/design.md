@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.3.2)
+# Kiln Sequences: design (v0.3.3)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -710,6 +710,28 @@ the one on disk:
 - During a print (`printing`, `paused`) or when Klipper's status could
   not be read (no `print_stats`): not written, put off to the print's
   end event or the next `klippy_ready`.
+
+**The restart warning goes after the restart** (v0.3.3). Moonraker keeps
+its warnings until Moonraker itself restarts, so before v0.3.3 the
+"restart Klipper to load it" warning stayed in `/server/info` (and as
+HelixScreen's "Printer warning") after the user had restarted Klipper.
+The component now remembers the warnings it added for a rewrite
+(`kiln_sequences_update`, `kiln_sequences_tools`) and, at every
+`klippy_ready`, removes them with `server.remove_warning` once Klipper
+runs the new file: the `generation` of its `_KILN_SEQ_FILES` (the file's
+`variable_generation`) equals the saved one.
+
+- A ready that rewrote the file itself, a reconnect with the old file
+  loaded, or a Klipper without `_KILN_SEQ_FILES`: the warning stays.
+- During and after a print the warning stays until Klipper is restarted
+  (no ready comes during a print); the rewrite itself still waits for
+  the print's end.
+- "couldn't be brought up to date" is not a restart warning: a ready
+  doesn't remove it; the next refresh that works does.
+- Moonraker restarted while Klipper runs the new file: the file already
+  matches, nothing is written and no warning is added.
+- A Moonraker without `remove_warning` (every Kiln OS line has it): no
+  error, the warning stays until Moonraker restarts.
 
 The comparison needs a deterministic generator: the same store, switches
 and T0-T3 choice give the same bytes (files sorted by name, maps built in

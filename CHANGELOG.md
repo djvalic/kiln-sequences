@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.3
+
+- **Fix: the "restart Klipper to load it" warning goes away after the
+  restart.** After an update rewrote sequences.cfg, Moonraker's warning
+  "sequences.cfg updated by Kiln Sequences ... restart Klipper to load it"
+  (and HelixScreen's "Printer warning" toast) stayed after Klipper was
+  restarted, until Moonraker itself restarted. Now, when Klipper is ready
+  again and runs the new file (its `_KILN_SEQ_FILES` generation is the
+  saved one), the warning is removed. The same holds for the T0-T3
+  warning. A warning shown after a print stays through the next print
+  until Klipper is restarted, as before; the file is still never
+  rewritten during a print. "couldn't be brought up to date" goes once a
+  later refresh works. The generated macros are the same apart from the
+  version in sequences.cfg's first line, so this update itself rewrites
+  the file once more and asks for one Klipper restart, and that warning
+  now clears after it. `requires_os` unchanged.
+
 ## 0.3.2
 
 - **Fix: the "Cancel & pause" tab tells how a pause works on your Kiln

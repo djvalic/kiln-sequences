@@ -36,7 +36,9 @@
 # saved sequences and rewritten if it differs (an update of the plugin, or
 # T0-T3 that no longer fit: bambufy-compat enabled since, they are left
 # out), with a Moonraker warning to restart Klipper; during a print that
-# waits for the print's end. Then Kiln's PRINT_START variables are checked
+# waits for the print's end. That warning goes once Klipper has loaded the
+# new file (a later ready whose _KILN_SEQ_FILES generation is the saved
+# one). Then Kiln's PRINT_START variables are checked
 # with the starts that follow them and sent as confirmed (_KILN_SEQ_FILES
 # live);
 # then and whenever a G-code file changes, the files whose fingerprint
@@ -102,6 +104,10 @@ class KilnSequences:
         self._ok_task: Any = None
         # sequences.cfg's refresh was put off (a print, or no status)
         self._refresh_pending = False
+        # Moonraker warnings of refresh_cfg still shown, by warn_id:
+        # "restart" (rewritten: goes when Klipper has loaded it) or
+        # "failed" (goes after the next refresh that works)
+        self._cfg_warns: Dict[str, str] = {}
         for name in WEB:
             self.server.register_endpoint(
                 "/server/kiln_sequences/" + name, ["GET"],
@@ -191,6 +197,7 @@ class KilnSequences:
             logging.exception("kiln_sequences: configfile")
         st = await self._status()
         await self.refresh_cfg(st)
+        self.clear_loaded(st)
         await self.push_live(st)
         await self.push_ok()
 
@@ -209,8 +216,15 @@ class KilnSequences:
                     "Kiln Sequences: sequences.cfg couldn't be brought up "
                     "to date (%s); Klipper keeps the one it has. Open the "
                     "Kiln Sequences page." % e, warn_id=WARN_UPDATE)
+                self._cfg_warns[WARN_UPDATE] = "failed"
                 return
         self._refresh_pending = res["deferred"]
+        if not res["deferred"]:
+            # Worked this time: an earlier "couldn't be brought up to
+            # date" is no longer true
+            for wid, why in list(self._cfg_warns.items()):
+                if why == "failed":
+                    self._drop_warning(wid)
         if not res["written"]:
             return
         if res["tools"]:
@@ -232,6 +246,37 @@ class KilnSequences:
                 "load it."
         logging.info(msg)
         self.server.add_warning(msg, warn_id=wid)
+        self._cfg_warns[wid] = "restart"
+
+    def clear_loaded(self, st: Dict[str, Any]) -> None:
+        """At Klipper's ready: the restart warnings of refresh_cfg are
+        removed once Klipper runs the file they asked to load, i.e. its
+        _KILN_SEQ_FILES generation (variable_generation, written into
+        sequences.cfg) is the saved one. A ready that rewrote the file
+        itself keeps them (the generation moved on); so does a print (no
+        ready comes during one)."""
+        restart = [w for w, why in self._cfg_warns.items()
+                   if why == "restart"]
+        if not restart:
+            return
+        loaded = (st.get("gcode_macro _KILN_SEQ_FILES") or {}).get(
+            "generation")
+        try:
+            if loaded is None or int(loaded) != int(
+                    self.svc.data.get("generation", 0)):
+                return
+        except (TypeError, ValueError):
+            return
+        logging.info("kiln_sequences: Klipper runs generation %s, "
+                     "restart warning removed", loaded)
+        for wid in restart:
+            self._drop_warning(wid)
+
+    def _drop_warning(self, wid: str) -> None:
+        self._cfg_warns.pop(wid, None)
+        remove = getattr(self.server, "remove_warning", None)
+        if remove is not None:
+            remove(wid)
 
     async def push_live(self, st: Dict[str, Any]) -> None:
         """Tell Klipper which PRINT_START variables the starts may follow

@@ -12,7 +12,9 @@ new start began since (CLEAR=<run>), and the learned times can be reset.
 When Klipper is ready the confirmed PRINT_START variables are sent (live),
 and sequences.cfg loses its T0-T3 when bambufy-compat was enabled since.
 After an update of the plugin sequences.cfg is regenerated when Klipper is
-ready, with a warning to restart Klipper (after the print during one).
+ready, with a warning to restart Klipper (after the print during one);
+the warning goes at the ready after that restart (Klipper's generation is
+the saved one), not before, and isn't added again at Moonraker's start.
 
 usage: python3 tests/test_component.py
 """
@@ -102,6 +104,9 @@ class Server:
 
     def add_warning(self, msg, warn_id=None, **kw):
         self.warnings[warn_id] = msg
+
+    def remove_warning(self, warn_id):
+        self.warnings.pop(warn_id, None)
 
     def send_event(self, name, *args):
         self.sent.append((name,) + args)
@@ -557,6 +562,118 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.text(), before)
         self.assertIn("couldn't be brought up to date",
                       self.srv.warnings[K.WARN_UPDATE])
+
+    # --- the restart warning goes once Klipper has loaded the file -----
+    def klipper_restarted(self, gen=None):
+        """Klipper restarted and loaded sequences.cfg as it is on disk:
+        its _KILN_SEQ_FILES generation is the file's."""
+        if gen is None:
+            gen = int(kseq.read_cfg(self.text()).get(
+                "gcode_macro _KILN_SEQ_FILES", "variable_generation"))
+        self.status["gcode_macro _KILN_SEQ_FILES"] = {"generation": gen}
+        run(self.c._on_ready())
+
+    def test_warning_cleared_after_klipper_restart(self):
+        old_gen = int(kseq.read_cfg(self.text()).get(
+            "gcode_macro _KILN_SEQ_FILES", "variable_generation"))
+        self.status["gcode_macro _KILN_SEQ_FILES"] = {"generation": old_gen}
+        self.start()
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
+        self.assertEqual(self.c.svc.data["generation"], old_gen + 1)
+        # A ready that still has the old file (Klipper reconnected, not
+        # restarted): the warning stays
+        run(self.c._on_ready())
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
+        text = self.text()
+        self.klipper_restarted()
+        self.assertEqual(self.text(), text)
+        self.assertEqual(self.srv.warnings, {})
+        self.assertNotIn("RESTART", " ".join(self.kl.gcode))
+
+    def test_no_generation_keeps_warning(self):
+        """Klipper without _KILN_SEQ_FILES (the plugin's include not
+        loaded): nothing says the new file runs, the warning stays."""
+        self.start()
+        run(self.c._on_ready())
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
+
+    def test_no_warning_at_moonraker_start_on_new_file(self):
+        """Klipper restarted (warning gone), then Moonraker restarted:
+        Klipper already runs the new file, nothing is added again."""
+        self.start()
+        self.klipper_restarted()
+        self.assertEqual(self.srv.warnings, {})
+        text = self.text()
+        self.srv = Server(self.d, self.status)
+        self.kl = self.srv.comps["klippy_apis"]
+        self.start()
+        self.assertEqual(self.text(), text)
+        self.assertEqual(self.srv.warnings, {})
+
+    def test_after_the_print_cleared_after_restart(self):
+        old_gen = int(kseq.read_cfg(self.text()).get(
+            "gcode_macro _KILN_SEQ_FILES", "variable_generation"))
+        self.status["gcode_macro _KILN_SEQ_FILES"] = {"generation": old_gen}
+        self.status["print_stats"] = {"state": "printing",
+                                      "filename": "slug.gcode"}
+        self.start()
+        self.assertEqual(self.srv.warnings, {})
+        self.status["print_stats"]["state"] = "complete"
+        run(self.srv.events["job_state:state_changed"](
+            "complete", {}, {"filename": "slug.gcode"}))
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
+        # The next print starts before any restart: still shown
+        self.status["print_stats"]["state"] = "printing"
+        run(self.srv.events["job_state:state_changed"](
+            "started", {}, {"filename": "slug.gcode"}))
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
+        self.status["print_stats"]["state"] = "complete"
+        self.klipper_restarted()
+        self.assertNotIn(K.WARN_UPDATE, self.srv.warnings)
+
+    def test_tools_warning_cleared_after_restart(self):
+        self.status["ad5x_plugins"]["enabled"] = ["bambufy-compat",
+                                                  "sequences"]
+        self.start()
+        self.assertIn(K.WARN_TOOLS, self.srv.warnings)
+        self.klipper_restarted()
+        self.assertNotIn(K.WARN_TOOLS, self.srv.warnings)
+
+    def test_failure_warning_not_cleared_by_ready(self):
+        """"couldn't be brought up to date": Klipper's generation is the
+        saved one (nothing was written), the warning stays; it goes once
+        a refresh works."""
+        p = os.path.join(self.seq_dir, "sequences.json")
+        with open(p) as f:
+            good = f.read()
+        data = json.loads(good)
+        seq = data["files"]["slug.gcode"]["sequences"]["start"]
+        seq["blocks"] = [b for b in seq["blocks"] if b["type"] != "home"]
+        with open(p, "w") as f:
+            json.dump(data, f)
+        self.start()
+        self.klipper_restarted()
+        self.assertIn("couldn't be brought up to date",
+                      self.srv.warnings[K.WARN_UPDATE])
+        # Fixed (here: the store as 0.2.5 left it); the next ready rewrites
+        # the file, the failure gives way to the restart warning
+        with open(p, "w") as f:
+            f.write(good)
+        self.c.svc.data = json.loads(good)
+        run(self.c._on_ready())
+        self.assertIn("restart Klipper", self.srv.warnings[K.WARN_UPDATE])
+        self.klipper_restarted()
+        self.assertEqual(self.srv.warnings, {})
+
+    def test_moonraker_without_remove_warning(self):
+        """An older Moonraker without remove_warning: no error."""
+        class Old(Server):
+            remove_warning = None
+        self.srv = Old(self.d, self.status)
+        self.kl = self.srv.comps["klippy_apis"]
+        self.start()
+        self.klipper_restarted()
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
 
 
 if __name__ == "__main__":
