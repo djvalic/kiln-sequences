@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.3.4)
+# Kiln Sequences: design (v0.3.5)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -521,7 +521,17 @@ the owner):
   `purge_box` makes the moves of Kiln's `_PURGE_BOX`: X `box.x`, Y
   `220 + dy` at F12000, then slowly to Y `box.y` (229 + dy) at F3000,
   then M400. The values come from `_PURGE_BOX_POS` (the TRASH_OFFSET
-  spot), the same variable the start's park and purge blocks read. The
+  spot), the same variable the start's park and purge blocks read.
+  From v0.3.5, as Kiln's `_PURGE_BOX` from Kiln OS v1.2.2 (plugin API
+  1.19, layer shifts at the box, issue #117 thread): when
+  `_KILN_BOX_MOTION` is in `printer`, the macro calls it before the three
+  moves and after the M400 sends `SET_VELOCITY_LIMIT` with
+  `printer.toolhead`'s limits as rendered before (the limits from before
+  the park). Without it (Kiln before v1.2.2, still within `requires_os`
+  1.12) the moves alone, as before. The way out of the box along Y
+  (below) stays uncapped, as in Kiln's `_PARK_END`.
+  `EndPark.test_purge_box_matches_kiln` (`KILN_OS=`) compares with the
+  tree's `_PURGE_BOX` either way. The
   plugin's macro does these moves itself, the way `_KILN_SEQ_TO_BOX`
   stands in for `_PRINT_START_TO_BOX`, so a `_PURGE_BOX` override in
   local.cfg doesn't change the end. `_PURGE_BOX_POS` is in every Kiln

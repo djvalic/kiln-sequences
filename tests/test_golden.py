@@ -1,8 +1,10 @@
-"""The generated AD5X macros, byte for byte, against the output of 0.3.3.
+"""The generated AD5X macros, byte for byte, against the goldens.
 
 tests/fixtures/golden/*.cfg were written by 0.3.3's generator (before the
 0.3.4 changes) from the stores below, with the first line (the header's
-version) cut off. Every later version must give the same text apart from
+version) cut off, and again by 0.3.5 (the end park into the purge box
+within _KILN_BOX_MOTION's limits: only _KILN_SEQ_PARK_END changed).
+Every later version must give the same text apart from
 that first line, unless a change to the macros is meant: then the goldens
 are written again (python3 tests/test_golden.py --write) and the
 CHANGELOG says what changed in the macros.

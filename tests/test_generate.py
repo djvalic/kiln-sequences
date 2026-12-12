@@ -687,6 +687,17 @@ def park_state(z=50.0, offset=0.0, box=True, homed="xyz", dx=0.0, dy=0.0):
     return pr
 
 
+def box_motion_state(pr):
+    """pr on a Kiln with _KILN_BOX_MOTION (v1.2.2): the macro (its
+    variables) in printer, the toolhead's limits (the AD5X config's)."""
+    pr["gcode_macro _KILN_BOX_MOTION"] = {"accel": 5000,
+                                          "square_corner_velocity": 5.0}
+    pr["toolhead"].update(max_velocity=600.0, max_accel=20000.0,
+                          square_corner_velocity=25.0,
+                          minimum_cruise_ratio=0.75)
+    return pr
+
+
 class EndPark(unittest.TestCase):
     """The end park's choices (v0.2.4): where (position / purge box) and
     how far the bed goes down (by_lift / to_bottom). The default way
@@ -770,15 +781,58 @@ class EndPark(unittest.TestCase):
                                     "G1 Y220.0 F12000", "G1 Y229.0 F3000",
                                     "M400"])
 
+    def test_purge_box_motion_limits(self):
+        """v0.3.5: with Kiln's _KILN_BOX_MOTION (v1.2.2, issue #117
+        thread) the box moves run within its limits, and the limits from
+        before the park are put back after, as Kiln's _PURGE_BOX; only on
+        the box way, never on the X/Y park."""
+        pr = box_motion_state(park_state(z=50.0, dx=-3.0, dy=-2.0))
+        out = self.park(pr, "P LIFT=10 X=107.5 Y=215 BOX=1")
+        self.assertEqual(out, ["G91", "G1 E-2 F1800", "G90", "G1 Z60.0 F1200",
+                               "_KILN_BOX_MOTION",
+                               "G1 X49.5 F12000", "G1 Y218.0 F12000",
+                               "G1 Y227.0 F3000", "M400",
+                               "SET_VELOCITY_LIMIT VELOCITY=600.0 "
+                               "ACCEL=20000.0 SQUARE_CORNER_VELOCITY=25.0 "
+                               "MINIMUM_CRUISE_RATIO=0.75"])
+        # Leaving the box first (a cancel during the start): the way out
+        # as before (Kiln's _PARK_END isn't capped), then the capped moves
+        pr = box_motion_state(park_state(z=5.0, dy=-2.0))
+        pr["toolhead"]["position"].update(x=52.5, y=227.0)
+        out = self.park(pr, "P LIFT=10 X=107.5 Y=215 BOX=1")
+        self.assertEqual(out[4:6], ["G1 Y218.0 F3000", "_KILN_BOX_MOTION"])
+        self.assertTrue(out[-1].startswith("SET_VELOCITY_LIMIT "))
+        # The X/Y park: nothing changes
+        out = self.park(box_motion_state(park_state(z=50.0)),
+                        "P LIFT=10 X=107.5 Y=215")
+        self.assertEqual(out[4:], ["G1 X107.5 Y215.0 F9000"])
+        # No purge box position: X/Y with the line, nothing capped
+        pr = box_motion_state(park_state(z=50.0, box=False))
+        out = self.park(pr, "P LIFT=10 X=107.5 Y=215 BOX=1")
+        self.assertFalse([x for x in out if "VELOCITY" in x or "BOX_MOTION" in x])
+
+    def test_purge_box_without_box_motion(self):
+        """A Kiln before v1.2.2 has no _KILN_BOX_MOTION: the box moves
+        alone, as 0.3.4 wrote them (no call to a macro that isn't there,
+        no SET_VELOCITY_LIMIT)."""
+        out = self.park(park_state(z=50.0), "P LIFT=10 X=107.5 Y=215 BOX=1")
+        self.assertNotIn("gcode_macro _KILN_BOX_MOTION", park_state())
+        self.assertEqual(out[4:], ["G1 X52.5 F12000", "G1 Y220.0 F12000",
+                                   "G1 Y229.0 F3000", "M400"])
+
     def test_purge_box_matches_kiln(self):
-        """The box moves are ad5x.cfg's _PURGE_BOX (Kiln OS v1.2) for the
-        same TRASH_OFFSET, when a Kiln tree is given."""
+        """The box moves are ad5x.cfg's _PURGE_BOX for the same
+        TRASH_OFFSET, when a Kiln tree is given: from v1.2.2 within
+        _KILN_BOX_MOTION's limits (the plugin's macro sees the macro in
+        printer), before it the moves alone."""
         tree = os.environ.get("KILN_OS")
         if not tree:
             self.skipTest("KILN_OS not set")
         with open(os.path.join(tree, "klipper", "ad5x.cfg")) as f:
             kiln = kseq.read_cfg(f.read())
         pr = park_state(z=50.0, dx=4.0, dy=-6.0)
+        if kiln.has_section("gcode_macro _KILN_BOX_MOTION"):
+            pr = box_motion_state(pr)
         want = kseq.render(kiln, "gcode_macro _PURGE_BOX", pr)
         got = self.park(pr, "P LIFT=10 X=107.5 Y=215 BOX=1")
         self.assertEqual([x for x in want if x != "G90"], got[4:])

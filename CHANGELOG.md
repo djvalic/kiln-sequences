@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.5
+
+- **Fix: the print end's park into the purge box keeps to Kiln's purge
+  box speed limits.** Kiln OS v1.2.2 runs every move at the purge box
+  (its own `_PURGE_BOX`, the brush, the wipes, the colour change) at
+  5000 mm/s² at most, because at full acceleration so close to the back
+  of the frame the motors could skip steps (layer shifts, issue #117
+  thread). The plugin's end park with "Park at: purge box" made the same
+  three moves at full acceleration. It now calls Kiln's
+  `_KILN_BOX_MOTION` before them and puts the limits from before the
+  park back after the `M400`, as Kiln's `_PURGE_BOX` does. On a Kiln
+  before v1.2.2 (no `_KILN_BOX_MOTION`) the park makes the moves alone,
+  as before; `requires_os` stays 1.12. The default park (X/Y) and the
+  way out of the box along Y first are unchanged, as in Kiln's
+  `_PARK_END`. The estimate is unchanged (three short moves: a fraction
+  of a second).
+- **The generated macros change only there:** `_KILN_SEQ_PARK_END` in
+  sequences.cfg (the goldens were written again; nothing else differs).
+  The update rewrites sequences.cfg once and asks for one Klipper
+  restart.
+
 ## 0.3.4
 
 - **AD5X only, safely.** Kiln OS v1.3 (plugin API 1.20/1.22) can run on
