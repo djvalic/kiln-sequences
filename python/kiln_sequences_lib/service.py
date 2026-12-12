@@ -6,6 +6,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import copy
+import json
 import os
 
 from . import VERSION, blocks, current, estimate, gcodefile, generate
@@ -21,7 +22,13 @@ STATUS_OBJECTS = {
     "gcode_macro PRINT_START": None, "gcode_macro _KILN_SEQ_FILES":
     ["generation", "use_start", "use_swap", "use_end", "files", "ok"],
     "ad5x_nozzle": ["size"],
-    "ad5x_plugins": ["ifs_owner", "api_version", "enabled", "host"],
+    # The plugin manager: printer.kiln_plugins (plugin API 1.20, the
+    # AD5X has both names for one object, other printers only this one),
+    # else printer.ad5x_plugins (before 1.20); device: API 1.22
+    "kiln_plugins": ["ifs_owner", "api_version", "enabled", "host",
+                     "device"],
+    "ad5x_plugins": ["ifs_owner", "api_version", "enabled", "host",
+                     "device"],
     "gcode_macro KILN_Z_MODE": ["mode", "source"],
     "gcode_macro _CHECK_Z_APPLY": ["apply_drift", "auto_max"],
     # Plugin API 1.19 (Kiln v1.2.2): the pause park's settings, for the
@@ -32,6 +39,74 @@ STATUS_OBJECTS = {
 }
 
 Z_MODES = ("mesh", "auto", "stock")
+OS_RELEASE_PATH = "/usr/lib/os-release"
+
+
+def plugins_status(status):
+    """printer.kiln_plugins (plugin API 1.20), else printer.ad5x_plugins
+    (the name before 1.20, which the AD5X keeps), {} when neither."""
+    for name in ("kiln_plugins", "ad5x_plugins"):
+        ap = status.get(name)
+        if isinstance(ap, dict) and ap:
+            return ap
+    return {}
+
+
+# AD5X only (docs/design.md, "Other printers"). The generated macros are
+# the AD5X's: on a printer with a Z-min endstop or without stepper_z's
+# position_endstop the print end's park fails before its "Heaters off",
+# and the start's purge box, brush and IFS blocks are the AD5X's. Where
+# Kiln OS says the printer is another one (plugin API 1.20/1.22, Kiln OS
+# v1.3), the use switches count as off, sequences.cfg gets no macros and
+# the page is read-only; sequences.json isn't touched. Unknown (an older
+# Kiln OS, which only runs on the AD5X): the AD5X, as before.
+AD5X_ID = "ad5x"
+# What GET /machine/kiln_os/info's device.id comes from (kiln_os.py
+# read_device): device.json's id, else os-release's VERSION_CODENAME
+# (none, or "AD5X": the AD5X)
+DEVICE_JSON = "/etc/kiln/device.json"
+DEVICE_SOURCES = {"klipper": "as Klipper reports it",
+                  "device.json": "as /etc/kiln/device.json says",
+                  "os-release": "as /usr/lib/os-release says"}
+OTHER_PRINTER_TEXT = (
+    "Kiln Sequences is made for the Flashforge AD5X only, and this printer "
+    "is %s (%s). Its macros could be unsafe here (its print end expects "
+    "the AD5X's Z switch at the bottom), so none are installed: the "
+    "printer runs Kiln's own print start, colour change and print end, "
+    "and this page is read-only. Sequences saved on an AD5X are kept "
+    "unchanged.")
+OTHER_PRINTER_CFG = """\
+# No macros: Kiln Sequences is made for the Flashforge AD5X only, and this
+# printer is %(id)s (%(source)s). The saved sequences (sequences.json) are
+# kept and not used; Kiln's own PRINT_START, PRINT_END and T0-T3 run.
+"""
+
+
+def os_device(device_json=DEVICE_JSON, os_release=OS_RELEASE_PATH):
+    """(device id, source) the way Kiln's /machine/kiln_os/info finds it:
+    device.json (schema 1 with an id and features), else os-release's
+    VERSION_CODENAME lowercased, only from Kiln's own os-release (it has
+    AD5X_PLUGIN_API: a laptop's Debian codename isn't a printer);
+    (None, "") when neither says (a Kiln OS before devices: the AD5X)."""
+    try:
+        with open(device_json) as f:
+            dev = json.load(f)
+        if isinstance(dev, dict) and dev.get("schema") == 1 and \
+                isinstance(dev.get("id"), str) and dev["id"] and \
+                isinstance(dev.get("features"), dict):
+            return dev["id"].strip().lower(), "device.json"
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os_release) as f:
+            keys = dict(ln.split("=", 1) for ln in f.read().splitlines()
+                        if "=" in ln)
+    except (OSError, ValueError):
+        keys = {}
+    code = keys.get("VERSION_CODENAME", "").strip().strip('"\'').strip()
+    if code and "AD5X_PLUGIN_API" in keys:
+        return code.lower(), "os-release"
+    return None, ""
 
 
 def z_mode(status):
@@ -93,14 +168,15 @@ UNSURE_TEXT = ("Kiln Sequences couldn't confirm that no other plugin drives "
 # 1.13 makes public (docs/design.md, "Kiln side needed"). Below it the
 # page shows the printer's sequences read-only.
 EDIT_API = (1, 13)
-OS_RELEASE = "/usr/lib/os-release"
+OS_RELEASE = OS_RELEASE_PATH
 READ_ONLY_TEXT = (
     "%s Editing needs plugin API 1.13 (Kiln OS v1.2), where the print start "
     "helpers the plugin calls are public. The page shows the printer's "
     "sequences read-only; nothing is saved or replaced.")
 # Who said which version (the first sentence of READ_ONLY_TEXT). Klipper's
-# word (printer.ad5x_plugins) wins over os-release's; from 1.13 Klipper
-# also says which host runs (printer.ad5x_plugins.host, docs/kiln-host.md).
+# word (printer.kiln_plugins, else printer.ad5x_plugins: plugins_status)
+# wins over os-release's; from 1.13 Klipper also says which host runs
+# (its host field, docs/kiln-host.md).
 HOST_NAMES = {"klippy": "Python klippy",
               "kiln-host": "kiln-host (Kiln's Rust Klipper host)"}
 API_FROM_HOST = "Klipper runs on %s, which reports plugin API %s."
@@ -374,7 +450,8 @@ def cancel_points(seq):
 
 
 class Service:
-    def __init__(self, config_dir, gcodes_dir, os_release=OS_RELEASE):
+    def __init__(self, config_dir, gcodes_dir, os_release=OS_RELEASE,
+                 device_json=DEVICE_JSON):
         self.config_dir = config_dir
         self.gcodes_dir = gcodes_dir
         self.dir = os.path.join(config_dir, "kiln-sequences")
@@ -385,21 +462,66 @@ class Service:
         self.learned = learn.Learned(self.learned_path)
         self._purge_start = None
         self.os_api = os_release_api(os_release)
+        self.os_device = os_device(device_json, os_release)
         self._cache = {}
         self._seen_plugins = None
+        self._seen_device = None
+
+    # --- which printer ---------------------------------------------------
+    def device(self, status):
+        """{"id", "ad5x", "source"}: the printer as Klipper reports it
+        (plugins_status device, API 1.22) and as Kiln OS's device files
+        say (os_device: /machine/kiln_os/info's device.id). Any of them
+        naming another printer than the AD5X decides (the safe side);
+        nothing known: the AD5X (id None), as before Kiln OS knew
+        devices."""
+        dev = plugins_status(status).get("device")
+        if isinstance(dev, dict):
+            self._seen_device = dict(dev)
+        else:
+            # A write without Klipper's status (a file rename): its last
+            # word
+            dev = self._seen_device
+        found = []
+        if isinstance(dev, dict):
+            did = str(dev.get("id") or "").strip().lower()
+            if did:
+                found.append((did, "klipper"))
+            elif dev.get("ad5x") is False:
+                found.append(("another printer", "klipper"))
+        if self.os_device[0]:
+            found.append(self.os_device)
+        for did, src in found:
+            if did != AD5X_ID:
+                return {"id": did, "ad5x": False, "source": src}
+        if found:
+            return {"id": AD5X_ID, "ad5x": True, "source": found[0][1]}
+        return {"id": None, "ad5x": True, "source": ""}
+
+    def is_ad5x(self, status):
+        return self.device(status)["ad5x"]
+
+    def device_text(self, status):
+        """Why the plugin does nothing here, "" on the AD5X."""
+        d = self.device(status)
+        if d["ad5x"]:
+            return ""
+        return OTHER_PRINTER_TEXT % (d["id"], DEVICE_SOURCES.get(
+            d["source"], d["source"]))
 
     # --- plugin API ----------------------------------------------------
     def api(self, status):
-        """The system's plugin API (printer.ad5x_plugins, else
-        os-release) as (major, minor), or None when unknown."""
-        v = parse_api((status.get("ad5x_plugins") or {}).get("api_version"))
+        """The system's plugin API (printer.kiln_plugins, else
+        printer.ad5x_plugins, else os-release) as (major, minor), or None
+        when unknown."""
+        v = parse_api(plugins_status(status).get("api_version"))
         return v or self.os_api
 
     def api_source(self, status):
         """Who reported api(): "klippy" / "kiln-host" (Klipper, with its
         host, 1.13 on), "klipper" (Klipper, no host field: before 1.13),
         "os-release", or "" when unknown."""
-        ap = status.get("ad5x_plugins") or {}
+        ap = plugins_status(status)
         if parse_api(ap.get("api_version")):
             host = ap.get("host")
             return host if host in HOST_NAMES else "klipper"
@@ -421,28 +543,40 @@ class Service:
         return API_FROM_OS % v
 
     def read_only(self, status):
+        if not self.is_ad5x(status):
+            return True
         a = self.api(status)
         return a is None or a < EDIT_API
 
     def read_only_reason(self, status):
         if not self.read_only(status):
             return ""
-        return READ_ONLY_TEXT % self.api_text(status)
+        return self.device_text(status) or \
+            READ_ONLY_TEXT % self.api_text(status)
 
     def _use_for_cfg(self, status):
         """The use switches written into sequences.cfg: the store's, all
-        off on a system known to be below API 1.13."""
+        off on a system known to be below API 1.13 or on another printer
+        than the AD5X."""
         a = self.api(status)
-        if a is not None and a < EDIT_API:
+        if (a is not None and a < EDIT_API) or not self.is_ad5x(status):
+            return {k: False for k in KINDS}
+        return store.uses(self.data)
+
+    def uses(self, status):
+        """The use switches as they work on this printer: the store's,
+        all off on another printer than the AD5X (the store unchanged)."""
+        if not self.is_ad5x(status):
             return {k: False for k in KINDS}
         return store.uses(self.data)
 
     # --- T0-T3: only when nothing else drives the tool changes -----------
     def _plugins(self, status):
-        """printer.ad5x_plugins as last reported (status, else the last
-        one seen), or None when Klipper never reported it."""
-        ap = status.get("ad5x_plugins")
-        if isinstance(ap, dict) and "ifs_owner" in ap:
+        """printer.kiln_plugins (else printer.ad5x_plugins) as last
+        reported (status, else the last one seen), or None when Klipper
+        never reported it."""
+        ap = plugins_status(status)
+        if "ifs_owner" in ap:
             en = ap.get("enabled")
             self._seen_plugins = {
                 "ifs_owner": ap.get("ifs_owner") or "",
@@ -484,6 +618,15 @@ class Service:
         return ""
 
     def _generate(self, status):
+        """sequences.cfg's text: the generated macros on the AD5X; on
+        another printer the header and a note only (no macros)."""
+        if not self.is_ad5x(status):
+            d = self.device(status)
+            head = generate.HEADER % {
+                "version": VERSION, "gen": int(self.data.get("generation", 0))}
+            return head + OTHER_PRINTER_CFG % {
+                "id": d["id"],
+                "source": DEVICE_SOURCES.get(d["source"], d["source"])}
         return generate.generate(self.data, use=self._use_for_cfg(status),
                                  with_tools=not self.tools_blocked(status))
 
@@ -565,7 +708,9 @@ class Service:
             "current": cur,
             "saved": {k: copy.deepcopy((self.data.get("default") or {}).get(
                 k)) for k in KINDS},
-            "use": store.uses(self.data),
+            "use": self.uses(status),
+            "saved_use": store.uses(self.data),
+            "device": self.device(status),
             "read_only": self.read_only(status),
             "read_only_reason": self.read_only_reason(status),
             "api_version": "%d.%d" % api if api else None,
@@ -583,8 +728,7 @@ class Service:
             "lane": ifslane.lane(None, status.get("ifs"),
                                  status.get("ifs_materials")),
             "has_ifs": bool(status.get("ifs")),
-            "ifs_owner": (status.get("ad5x_plugins") or {}).get("ifs_owner")
-            or "",
+            "ifs_owner": plugins_status(status).get("ifs_owner") or "",
             "tool_clash": self.tool_clash(status),
             "tools_blocked": self.tools_blocked(status),
             "limits": limits_from(status),
@@ -727,6 +871,10 @@ class Service:
         default first (what runs stays what ran), which must pass the
         safety rules like any saved sequence. Turning on needs API 1.13;
         turning off always works."""
+        if payload.get("use") is not None and not self.is_ad5x(status):
+            # The switches count as off here; the saved ones stay as they
+            # are for the AD5X
+            raise SequenceError(self.device_text(status))
         if "advanced" in payload:
             if not isinstance(payload["advanced"], bool):
                 raise SequenceError("advanced: true or false")
@@ -766,8 +914,11 @@ class Service:
 
     def commit(self, status):
         """Every saved sequence checked again, then the store and
-        sequences.cfg written (the cfg first: a failure leaves both old)."""
-        self.verify_all(status)
+        sequences.cfg written (the cfg first: a failure leaves both old).
+        On another printer than the AD5X the cfg has no macros (_generate),
+        so nothing is checked against its limits: a reset always works."""
+        if self.is_ad5x(status):
+            self.verify_all(status)
         store.write_atomic(self.cfg_path, self._generate(status))
         store.save(self.store_path, self.data)
         return {"generation": self.data["generation"],
@@ -841,6 +992,22 @@ class Service:
         if "print_stats" not in status or is_printing(status):
             out["deferred"] = True
             return out
+        if not self.is_ad5x(status):
+            # Another printer: the macros come out of sequences.cfg (a
+            # copied config, or Klipper's word came after Moonraker's
+            # start). sequences.json and its generation are left alone.
+            out["device"] = self.device(status)["id"]
+            try:
+                with open(self.cfg_path) as f:
+                    have = f.read()
+            except FileNotFoundError:
+                have = None
+            out["old"] = generate.header_version(have)
+            want = self._generate(status)
+            if have != want:
+                store.write_atomic(self.cfg_path, want)
+                out["written"] = True
+            return out
         if self.data.get("broken"):
             # sequences.json couldn't be read (kept aside, Moonraker warns):
             # the last good sequences.cfg isn't replaced from an empty store
@@ -865,6 +1032,21 @@ class Service:
             raise
         out["written"] = True
         return out
+
+    def cfg_loaded(self, status):
+        """Klipper runs the sequences.cfg last written: on the AD5X its
+        _KILN_SEQ_FILES generation is the saved one; on another printer
+        Klipper (its status read) has no _KILN_SEQ_FILES."""
+        if not self.is_ad5x(status):
+            return "print_stats" in status and \
+                "gcode_macro _KILN_SEQ_FILES" not in status
+        loaded = (status.get("gcode_macro _KILN_SEQ_FILES") or {}).get(
+            "generation")
+        try:
+            return loaded is not None and int(loaded) == int(
+                self.data.get("generation", 0))
+        except (TypeError, ValueError):
+            return False
 
     def refresh_tools(self, status):
         """refresh_cfg, True when sequences.cfg was rewritten."""
@@ -937,7 +1119,7 @@ class Service:
         time), [] when there are none to confirm; None when Klipper hasn't
         loaded the plugin's macros."""
         if not isinstance((status.get("gcode_macro _KILN_SEQ_FILES") or {})
-                          .get("files"), dict):
+                          .get("files"), dict) or not self.is_ad5x(status):
             return None, ""
         values, problem = self.live_check(status)
         nums = []
@@ -993,7 +1175,7 @@ class Service:
         None when Klipper hasn't loaded the plugin's macros. Numbers only:
         nothing in it needs quoting."""
         if not isinstance((status.get("gcode_macro _KILN_SEQ_FILES") or {})
-                          .get("files"), dict):
+                          .get("files"), dict) or not self.is_ad5x(status):
             return None
         return "SET_GCODE_VARIABLE MACRO=_KILN_SEQ_FILES VARIABLE=ok " \
             "VALUE=[%s]" % ",".join(str(n) for n in self.verified(status))
@@ -1075,7 +1257,8 @@ class Service:
         prime line goes on the bed: not counted. None when no saved start
         has a Purge box full check. An estimate (estimate.py): with the
         first colour not known it counts a change, so it errs high."""
-        if self.purge_limit() is None:
+        if self.purge_limit() is None or not self.is_ad5x(status):
+            self._purge_start = None
             return None
         info = self.file_info(filename) if filename else None
         change = None

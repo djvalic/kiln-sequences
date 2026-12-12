@@ -10,6 +10,11 @@
 # plugin's python/kiln_sequences_lib (on Moonraker's sys.path while the
 # plugin is on); this file is only the glue.
 #
+# AD5X only: on a printer Kiln OS names as another one (Kiln OS v1.3:
+# printer.kiln_plugins' device, /machine/kiln_os/info's device id) the use
+# switches count as off, sequences.cfg has no macros and the page is
+# read-only (service.Service.device).
+#
 # Enabling the plugin replaces nothing: Kiln's PRINT_START, PRINT_END and
 # T0-T3 run until the page's use switch for that sequence is turned on.
 #
@@ -227,7 +232,14 @@ class KilnSequences:
                     self._drop_warning(wid)
         if not res["written"]:
             return
-        if res["tools"]:
+        if res.get("device"):
+            # Not the AD5X (Kiln OS v1.3's device id): the macros came out
+            wid = WARN_UPDATE
+            msg = ("Kiln Sequences: this printer is %s, not the AD5X, so "
+                   "sequences.cfg no longer has the plugin's macros (your "
+                   "saved sequences are kept) - restart Klipper to load it."
+                   % res["device"])
+        elif res["tools"]:
             msg = ("Kiln Sequences: T0-T3 changed in sequences.cfg "
                    "(%s) - restart Klipper to load it." % (
                        self.svc.tools_blocked(st) or
@@ -250,25 +262,21 @@ class KilnSequences:
 
     def clear_loaded(self, st: Dict[str, Any]) -> None:
         """At Klipper's ready: the restart warnings of refresh_cfg are
-        removed once Klipper runs the file they asked to load, i.e. its
-        _KILN_SEQ_FILES generation (variable_generation, written into
-        sequences.cfg) is the saved one. A ready that rewrote the file
-        itself keeps them (the generation moved on); so does a print (no
-        ready comes during one)."""
+        removed once Klipper runs the file they asked to load
+        (svc.cfg_loaded): its _KILN_SEQ_FILES generation
+        (variable_generation, written into sequences.cfg) is the saved
+        one; on another printer than the AD5X, Klipper has no
+        _KILN_SEQ_FILES. A ready that rewrote the file itself keeps them
+        (the generation moved on); so does a print (no ready comes during
+        one)."""
         restart = [w for w, why in self._cfg_warns.items()
                    if why == "restart"]
-        if not restart:
-            return
-        loaded = (st.get("gcode_macro _KILN_SEQ_FILES") or {}).get(
-            "generation")
-        try:
-            if loaded is None or int(loaded) != int(
-                    self.svc.data.get("generation", 0)):
-                return
-        except (TypeError, ValueError):
+        if not restart or not self.svc.cfg_loaded(st):
             return
         logging.info("kiln_sequences: Klipper runs generation %s, "
-                     "restart warning removed", loaded)
+                     "restart warning removed",
+                     (st.get("gcode_macro _KILN_SEQ_FILES") or {}).get(
+                         "generation"))
         for wid in restart:
             self._drop_warning(wid)
 

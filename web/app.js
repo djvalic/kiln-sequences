@@ -188,7 +188,8 @@
       title: on.length ? 'These run the sequences saved here (Settings)'
         : 'Nothing saved here runs until you switch it on in Settings'}));
     if (st.read_only)
-      c.appendChild(el('span', {class: 'chip warn', text: 'Read-only',
+      c.appendChild(el('span', {class: 'chip warn',
+        text: st.device && st.device.ad5x === false ? 'Read-only: not an AD5X' : 'Read-only',
         title: st.read_only_reason}));
     if (st.printing)
       c.appendChild(el('span', {class: 'chip warn', text: 'Printing'}));

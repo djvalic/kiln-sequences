@@ -72,6 +72,8 @@ process.on('uncaughtException', e => { console.error('EXCEPTION', e); errors++; 
 function shot(label) {
   console.log('===== ' + label);
   console.log(byId.panel.text().split('\n').filter(l => l.trim()).slice(0, 200).join('\n'));
+  console.log('chips: ' + byId.chips.textContent);
+  console.log('actions: ' + byId.actions.textContent);
 }
 
 (async () => {

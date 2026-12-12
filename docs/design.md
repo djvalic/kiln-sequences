@@ -1,4 +1,4 @@
-# Kiln Sequences: design (v0.3.3)
+# Kiln Sequences: design (v0.3.4)
 
 A page on the printer where you see and build the print start, the colour
 change and the print end from blocks. You can see what each block costs in
@@ -61,9 +61,66 @@ as `macro-pack` / `kiln-macro-pack`). As an official Kiln plugin it uses
   - else below 1.19: "no park", and that v1.2.2 parks;
   - else (nothing known): both ways, by Kiln version.
   `requires_os` doesn't change for it.
-- **Where the version comes from:** `printer.ad5x_plugins.api_version`,
-  else `AD5X_PLUGIN_API` in `/usr/lib/os-release`. When neither is known,
-  the page is read-only, but the cfg keeps the stored switches.
+- **Where the version comes from:** `printer.kiln_plugins.api_version`
+  (plugin API 1.20: Kiln's name for the plugin manager; the AD5X has the
+  one object under both names, another printer only this one), else
+  `printer.ad5x_plugins.api_version`, else `AD5X_PLUGIN_API` in
+  `/usr/lib/os-release`. When none is known, the page is read-only, but
+  the cfg keeps the stored switches. Everything the service reads from
+  the plugin manager (`api_version`, `host`, `ifs_owner`, `enabled`,
+  `device`) goes through `service.plugins_status`, `kiln_plugins` first;
+  both names are in `STATUS_OBJECTS` (Klipper leaves out an object it
+  doesn't have).
+- **The generated macros keep the AD5X names** (`'ad5x_sound' in
+  printer` for Sound and the cool-down beep, `printer.ad5x_plugins` in
+  `_KILN_SEQ_UNLOAD`). They run only on the AD5X ("Other printers"
+  below), which keeps the `ad5x_` names for good (Kiln's
+  `docs/devices.md`, "Kiln names"), and changing them would change the
+  macro text (v0.3.4 keeps it byte for byte, `tests/test_golden.py`).
+  The service and the page read no sound object.
+- **Other printers (v0.3.4).** The generated macros are the AD5X's: on a
+  printer with a Z-min endstop, or without `stepper_z`'s
+  `position_endstop`, the print end's park fails before "Heaters off",
+  leaving the heaters on; the start's purge box, brush and IFS blocks are
+  the AD5X's too. So the plugin stays AD5X-only, and
+  `Service.device(status)` asks which printer this is:
+  - Klipper's word: `plugins_status(status)["device"]` (API 1.22:
+    `{id, ad5x, compatible}`; `id` other than `ad5x`, or `ad5x: false`);
+    the last one seen is kept for writes without a status (a rename);
+  - Kiln OS's word, read once at Moonraker's start the way
+    `GET /machine/kiln_os/info` makes `device.id` (Kiln's `kiln_os.py`
+    `read_device`): `/etc/kiln/device.json`'s `id` (schema 1, with
+    `features`), else `VERSION_CODENAME` from `/usr/lib/os-release`,
+    taken only when that file is Kiln's (it has `AD5X_PLUGIN_API`);
+  - any of them naming another printer decides (the safe side); none
+    known (Kiln OS before v1.3, which runs on the AD5X only) means the
+    AD5X, as before.
+
+  On another printer:
+  - the use switches count as off (`state.use` all off, `state.saved_use`
+    what sequences.json has), turning one on or off is refused (400),
+    saving is refused, the page is read-only with the reason ("Kiln
+    Sequences is made for the Flashforge AD5X only, and this printer is
+    creator5 (as Klipper reports it). ...") and its chip says
+    "Read-only: not an AD5X";
+  - `sequences.cfg` is the header and a comment, no macros
+    (`Service._generate`): `ensure_cfg` writes it that way, and when
+    Klipper is ready `refresh_cfg` replaces a file with macros (a copied
+    config) with it, with the warning "this printer is creator5, not the
+    AD5X, so sequences.cfg no longer has the plugin's macros (your saved
+    sequences are kept) - restart Klipper", never during a print. The
+    warning goes at the first ready where Klipper has no
+    `_KILN_SEQ_FILES` (`Service.cfg_loaded`);
+  - sequences.json isn't written, nor its generation moved, except by
+    "Reset to Kiln's default" (rule 7), which works without checking the
+    saved sequences against this printer's limits (nothing of them goes
+    into the cfg);
+  - nothing is sent to Klipper: no `_KILN_SEQ_FILES` `ok`/`live`, no
+    purge box count.
+
+  `requires_os` stays 1.12 (the device fields are read where they exist).
+  `plugin.json` doesn't declare `devices` (read from `requires_os` 1.22
+  only).
 - **Who reported it** (`service.api_source`, `state.api_source`): the
   read-only message starts with it, and Settings shows it next to the
   version.
@@ -639,7 +696,7 @@ a login, since they are static.
 | Method | Path | Body / query | Answer |
 |---|---|---|---|
 | GET | `/server/kiln_sequences/ui`, `/app.js`, `/rules.js`, `/style.css` | | the page |
-| GET | `/server/kiln_sequences/state` | | catalog; Kiln's defaults; `current` (per kind: sequence, layout, note); `defaults` and `default_source` (what the editor opens); `saved` (your defaults); `use`; `read_only`, `read_only_reason`, `api_version`, `api_source` (klippy, kiln-host, klipper, os-release or ""), `edit_api`; `tool_clash` (bambufy-compat when enabled), `tools_blocked` (why T0-T3 are left out, or ""); `learned` (prints, keys, learned, min_samples); `busy`; generation vs the one Klipper loaded; printing; IFS lane; limits; pause/cancel texts |
+| GET | `/server/kiln_sequences/state` | | catalog; Kiln's defaults; `current` (per kind: sequence, layout, note); `defaults` and `default_source` (what the editor opens); `saved` (your defaults); `use` (as they work here: all off on another printer than the AD5X), `saved_use` (v0.3.4, sequences.json's), `device` (v0.3.4: `id`, `ad5x`, `source`); `read_only`, `read_only_reason`, `api_version`, `api_source` (klippy, kiln-host, klipper, os-release or ""), `edit_api`; `tool_clash` (bambufy-compat when enabled), `tools_blocked` (why T0-T3 are left out, or ""); `learned` (prints, keys, learned, min_samples); `busy`; generation vs the one Klipper loaded; printing; IFS lane; limits; pause/cancel texts |
 | GET | `/server/kiln_sequences/files` | | gcodes with `sequence`: none/current/stale/missing |
 | GET | `/server/kiln_sequences/file` | `filename` | parsed file, lane, `slots` (the start's IFS materials), status, sequences and `source`, `runs`, first-colour change now, whole-print estimate |
 | POST | `/server/kiln_sequences/check` | `kind, sequence, filename?, change?` | `ok`, issues, normalized sequence, estimate, cancel texts, whole print |
@@ -1161,8 +1218,9 @@ box way, guarded with `in printer`), `IFS_SWAP CHANNEL= [FLUSH=] [ROUNDS=]
 [PURGE=]`, `IFS_MAP_TOOL TOOL= SLOT=`, `BED_SOAK_START BED= FROM=
 SECONDS= PER_DEGREE= MAX= MODE= POINTS=`, `BED_SOAK_WAIT`, `NOZZLE_GUARD
 ARM=1`, `WEIGHT_TARE`, `printer.ifs` (`tool_map`, `channel`,
-`loaded_source`), `printer.ifs_materials`, `printer.ad5x_plugins`
-(`ifs_owner`, `enabled`), bambufy-compat's `_NOPOOP_T TOOL=`.
+`loaded_source`), `printer.ifs_materials`, `printer.kiln_plugins`
+(1.20), else `printer.ad5x_plugins` (`ifs_owner`, `enabled`; 1.22
+`device`), bambufy-compat's `_NOPOOP_T TOOL=`.
 
 ## Design decisions (2026-12-01)
 

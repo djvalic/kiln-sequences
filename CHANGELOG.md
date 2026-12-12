@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.4
+
+- **AD5X only, safely.** Kiln OS v1.3 (plugin API 1.20/1.22) can run on
+  other printers, where this plugin's macros could be unsafe: its print
+  end expects the AD5X's Z switch at the bottom, so on a printer with a
+  Z-min endstop or without `position_endstop` it fails before switching
+  the heaters off. When Kiln OS says the printer isn't the AD5X (Klipper's
+  `printer.kiln_plugins` device, or the device id `/machine/kiln_os/info`
+  reports, from `/etc/kiln/device.json` or Kiln's os-release):
+  - the use switches count as off and can't be changed, nothing can be
+    saved, and the page is read-only with the reason ("Kiln Sequences is
+    made for the Flashforge AD5X only, and this printer is ...");
+  - sequences.cfg gets no macros (plugin.cfg's `KILN_SEQUENCES` link
+    stays); a copied one with macros is emptied
+    when Klipper is ready, never during a print, with a warning to
+    restart Klipper that goes once Klipper runs without them;
+  - nothing is sent to Klipper (file checks, live start values, purge
+    box count);
+  - your saved sequences (sequences.json) are left as they are, and
+    "Reset to Kiln's default" still works.
+  When Kiln OS doesn't say (Kiln OS before v1.3, which only runs on the
+  AD5X), nothing changes.
+- **Kiln's new names.** The plugin manager is read as
+  `printer.kiln_plugins` first and `printer.ad5x_plugins` after it (plugin
+  version, Klipper host, IFS owner, enabled plugins), so it also works
+  where only the new name exists. The generated macros still check
+  `ad5x_sound` and `ad5x_plugins`, which the AD5X keeps for good.
+- **The generated macros are unchanged** apart from the version in
+  sequences.cfg's first line (a new test compares them with 0.3.3's byte
+  for byte). So this update rewrites the file once and asks for one
+  Klipper restart, as every update does. `requires_os` unchanged (1.12).
+
 ## 0.3.3
 
 - **Fix: the "restart Klipper to load it" warning goes away after the

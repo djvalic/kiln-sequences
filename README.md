@@ -160,6 +160,17 @@ it did before (`mesh_every_print`). kiln-host in Kiln OS v1.2.0-rc1 and rc2 repo
 plugin API 1.12 by mistake (fixed in rc3): there the page is read-only and
 says which host reported which version.
 
+## AD5X only
+
+The macros this plugin makes are for the Flashforge AD5X. From Kiln OS
+v1.3 the printer says which model it is; on any other printer the
+plugin installs none of its sequence macros (only the `KILN_SEQUENCES`
+link stays), its use switches count as off, and the page
+is read-only and says why. Kiln's own print start, colour change and
+print end run there. Sequences saved on an AD5X are kept as they are.
+On a Kiln OS that doesn't say (before v1.3, the AD5X only) nothing
+changes.
+
 ## Login
 
 No login of its own, like Mainsail and Fluidd: the page's API uses
@@ -169,14 +180,18 @@ Moonraker's login on.
 ## Develop
 
 - `python3 tests/test_*.py`: offline tests. `test_page.py` and
-  `test_rules_js.py` need `node`.
+  `test_rules_js.py` need `node`. `test_golden.py` compares the
+  generated macros with 0.3.3's byte for byte (apart from the version
+  line); `python3 tests/test_golden.py --write` rewrites the goldens when
+  a change to the macros is meant.
 - `KILN_TOOLS=<kiln-os>/tools python3 tests/test_plugin.py`: loads the
   plugin through Kiln's plugin manager.
 - `tests/emu_klippy_batch.sh <kiln-os tree with the v1.2 start>`: real
   klippy in batch mode with the Kiln config, and kiln-host's config check.
 - `tools/dev_server.py`: the page on the laptop with sample data (a v1.2
   printer; `--api 1.12` for the read-only page, with `--host kiln-host
-  --os-api 1.13` as kiln-host of v1.2.0-rc1/rc2 reports it), at
+  --os-api 1.13` as kiln-host of v1.2.0-rc1/rc2 reports it; `--api 1.22
+  --device creator5` for another printer than the AD5X), at
   http://127.0.0.1:7125/server/kiln_sequences/ui.
 
 Design: `docs/design.md`. GPLv3.

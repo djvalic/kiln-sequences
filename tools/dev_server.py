@@ -148,6 +148,9 @@ def main():
                     help="the Klipper host it reports (1.13 on)")
     ap.add_argument("--os-api", help="AD5X_PLUGIN_API in a stand-in "
                     "os-release (default: none)")
+    ap.add_argument("--device", help="the printer Klipper reports "
+                    "(kiln_plugins device id, plugin API 1.22: ad5x, "
+                    "creator5); another than ad5x: the page is read-only")
     ap.add_argument("--z-mode", choices=("mesh", "auto", "stock", "none"),
                     help="the printer has KILN_Z_MODE (plugin API 1.14) "
                     "with this mode saved (none: none saved)")
@@ -167,6 +170,14 @@ def main():
         status["ad5x_plugins"]["api_version"] = a.api
     if a.host:
         status["ad5x_plugins"]["host"] = a.host
+    if a.device:
+        # Kiln OS v1.3 (plugin API 1.22): the device in the plugin
+        # manager's status; another printer has only kiln_plugins
+        status["ad5x_plugins"]["device"] = {
+            "id": a.device, "ad5x": a.device == "ad5x", "compatible": []}
+        status["kiln_plugins"] = status["ad5x_plugins"]
+        if a.device != "ad5x":
+            del status["ad5x_plugins"]
     if a.z_mode:
         saved = a.z_mode if a.z_mode != "none" else ""
         status["gcode_macro KILN_Z_MODE"] = {
@@ -179,7 +190,8 @@ def main():
         osr = os.path.join(work, "os-release")
         with open(osr, "w") as f:
             f.write('NAME="Kiln OS"\nAD5X_PLUGIN_API="%s"\n' % a.os_api)
-    svc = svc_mod.Service(cfg, gc, os_release=osr)
+    svc = svc_mod.Service(cfg, gc, os_release=osr,
+                          device_json=os.path.join(work, "none"))
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(svc, status))
     print("http://127.0.0.1:%d/server/kiln_sequences/ui  (work dir %s)" % (
         a.port, work), flush=True)

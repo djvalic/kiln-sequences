@@ -665,6 +665,38 @@ class Upgrade(unittest.TestCase):
         self.klipper_restarted()
         self.assertEqual(self.srv.warnings, {})
 
+    def test_other_printer_macros_taken_out(self):
+        """v0.3.4: a config with AD5X saves on a printer Klipper names
+        another one (kiln_plugins device, plugin API 1.22, no
+        ad5x_plugins): the macros come out of sequences.cfg with a warning
+        to restart Klipper, sequences.json stays, nothing is sent to
+        Klipper; the warning goes once Klipper runs without the macros."""
+        p = os.path.join(self.seq_dir, "sequences.json")
+        with open(p, "rb") as f:
+            saved = f.read()
+        kp = dict(self.status.pop("ad5x_plugins"), api_version="1.22",
+                  device={"id": "creator5", "ad5x": False, "compatible": []})
+        self.status["kiln_plugins"] = kp
+        self.status["gcode_macro _KILN_SEQ_FILES"] = {
+            "generation": 1, "files": {}, "use_start": 1}
+        self.start()
+        self.assertNotIn("[gcode_macro", self.text())
+        msg = self.srv.warnings[K.WARN_UPDATE]
+        self.assertIn("this printer is creator5, not the AD5X", msg)
+        self.assertIn("restart Klipper", msg)
+        self.assertEqual(self.kl.gcode, [])
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), saved)
+        st = run(self.c._state(Req()))
+        self.assertTrue(st["read_only"])
+        self.assertIn("AD5X only", st["read_only_reason"])
+        # Klipper not restarted yet: the warning stays; restarted: gone
+        run(self.c._on_ready())
+        self.assertIn(K.WARN_UPDATE, self.srv.warnings)
+        del self.status["gcode_macro _KILN_SEQ_FILES"]
+        run(self.c._on_ready())
+        self.assertEqual(self.srv.warnings, {})
+
     def test_moonraker_without_remove_warning(self):
         """An older Moonraker without remove_warning: no error."""
         class Old(Server):

@@ -100,6 +100,22 @@ class Page(unittest.TestCase):
         self.assertIn("This Kiln OS itself has 1.13", out)
         self.assertIn("plugin API 1.12 from kiln-host", out)
 
+    def test_other_printer(self):
+        # v0.3.4: on another printer than the AD5X (plugin API 1.22's
+        # kiln_plugins device, no ad5x_plugins) the page is read-only and
+        # says why; the plugin API is read from kiln_plugins
+        out = self.smoke("1.22", ["--device", "creator5"])
+        self.assertIn("Read-only: not an AD5X", out)
+        self.assertIn("Kiln Sequences is made for the Flashforge AD5X "
+                      "only, and this printer is creator5", out)
+        self.assertIn("plugin API 1.22", out)
+        self.assertNotIn("Apply (restart Klipper)", out)
+        self.assertNotIn("Save as default", out)
+        out = self.smoke("1.22", ["--device", "ad5x"])
+        self.assertNotIn("Read-only: not an AD5X", out)
+        self.assertNotIn("made for the Flashforge AD5X only", out)
+        self.assertIn("Save as default", out)
+
     def smoke(self, api=None, extra=()):
         port = free_port()
         work = tempfile.mkdtemp()
